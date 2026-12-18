@@ -6,6 +6,8 @@ import android.graphics.Bitmap
 import android.net.Uri
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
+import com.cutoutlab.app.io.ExportFormat
+import com.cutoutlab.app.io.ExportResolution
 import com.cutoutlab.app.io.Exporter
 import com.cutoutlab.app.io.ImageLoader
 import com.cutoutlab.app.seg.EdgeSamEngine
@@ -41,6 +43,9 @@ data class MainUiState(
     val selectedEngine: EngineId = EngineId.ML_KIT,
     val availableEngines: Set<EngineId> = setOf(EngineId.ML_KIT),
     val featherPx: Int = 0,
+    val isCropping: Boolean = false,
+    val exportFormat: ExportFormat = ExportFormat.PNG,
+    val exportResolution: ExportResolution = ExportResolution.ORIGINAL,
     val isBusy: Boolean = false,
     val statusText: String? = null,
     val isDownloadingModel: Boolean = false,
@@ -113,6 +118,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     isBusy = true,
+                    isCropping = false,
                     statusText = "Loading image",
                     errorMessage = null,
                     infoMessage = null,
@@ -153,6 +159,102 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun startCrop() {
+        if (_uiState.value.sourceBitmap == null || _uiState.value.isBusy) return
+        _uiState.update {
+            it.copy(
+                isCropping = true,
+                showCompareGrid = false,
+                fullscreenCompareItem = null,
+                errorMessage = null,
+                infoMessage = null
+            )
+        }
+    }
+
+    fun cancelCrop() {
+        _uiState.update { it.copy(isCropping = false) }
+    }
+
+    fun applyCrop(normLeft: Float, normTop: Float, normRight: Float, normBottom: Float) {
+        val state = _uiState.value
+        val src = state.sourceBitmap ?: return
+        val left = (normLeft.coerceIn(0f, 1f) * src.width).toInt().coerceIn(0, src.width - 1)
+        val top = (normTop.coerceIn(0f, 1f) * src.height).toInt().coerceIn(0, src.height - 1)
+        val right = (normRight.coerceIn(0f, 1f) * src.width).toInt().coerceIn(left + 1, src.width)
+        val bottom = (normBottom.coerceIn(0f, 1f) * src.height).toInt().coerceIn(top + 1, src.height)
+        val cropW = (right - left).coerceAtLeast(1)
+        val cropH = (bottom - top).coerceAtLeast(1)
+
+        if (cropW == src.width && cropH == src.height) {
+            _uiState.update { it.copy(isCropping = false) }
+            return
+        }
+
+        activeJob?.cancel()
+        activeJob = viewModelScope.launch {
+            try {
+                val (croppedSrc, croppedMask, croppedResult) = withContext(Dispatchers.Default) {
+                    val cSrc = Bitmap.createBitmap(src, left, top, cropW, cropH)
+                    val prevMask = state.lastMask
+                    val cMask = if (prevMask != null && prevMask.width == src.width && prevMask.height == src.height) {
+                        val outAlpha = ByteArray(cropW * cropH)
+                        for (y in 0 until cropH) {
+                            val srcOffset = (top + y) * src.width + left
+                            val dstOffset = y * cropW
+                            System.arraycopy(prevMask.alphaMask, srcOffset, outAlpha, dstOffset, cropW)
+                        }
+                        prevMask.copy(
+                            alphaMask = outAlpha,
+                            width = cropW,
+                            height = cropH
+                        )
+                    } else {
+                        null
+                    }
+                    val cResult = if (cMask != null) {
+                        MaskOps.applyAlphaMask(cSrc, cMask.alphaMask, state.featherPx)
+                    } else {
+                        null
+                    }
+                    Triple(cSrc, cMask, cResult)
+                }
+
+                _uiState.update {
+                    it.copy(
+                        sourceBitmap = croppedSrc,
+                        lastMask = croppedMask,
+                        resultBitmap = croppedResult,
+                        isCropping = false,
+                        infoMessage = "Cropped to ${cropW}×${cropH} px"
+                    )
+                }
+            } catch (_: OutOfMemoryError) {
+                _uiState.update {
+                    it.copy(
+                        isCropping = false,
+                        errorMessage = "Out of memory while cropping image."
+                    )
+                }
+            } catch (e: Exception) {
+                _uiState.update {
+                    it.copy(
+                        isCropping = false,
+                        errorMessage = e.message ?: "Crop failed."
+                    )
+                }
+            }
+        }
+    }
+
+    fun selectExportFormat(format: ExportFormat) {
+        _uiState.update { it.copy(exportFormat = format, infoMessage = null) }
+    }
+
+    fun selectExportResolution(resolution: ExportResolution) {
+        _uiState.update { it.copy(exportResolution = resolution, infoMessage = null) }
+    }
+
     fun selectEngine(id: EngineId) {
         if (_uiState.value.isBusy) return
         if (id !in _uiState.value.availableEngines) return
@@ -182,6 +284,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     isBusy = true,
+                    isCropping = false,
                     statusText = "Running ${targetId.displayName}",
                     errorMessage = null,
                     infoMessage = null,
@@ -269,6 +372,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update {
                 it.copy(
                     isBusy = true,
+                    isCropping = false,
                     showCompareGrid = true,
                     fullscreenCompareItem = null,
                     compareResults = emptyList(),
@@ -368,26 +472,42 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(fullscreenCompareItem = null) }
     }
 
-    fun savePng(overrideBitmap: Bitmap? = null) {
-        val target = overrideBitmap ?: _uiState.value.resultBitmap ?: return
+    fun saveExport(overrideBitmap: Bitmap? = null) {
+        val state = _uiState.value
+        val target = overrideBitmap ?: state.resultBitmap ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(errorMessage = null, infoMessage = null) }
             try {
-                val path = Exporter.savePngToMediaStore(appContext, target)
-                _uiState.update { it.copy(infoMessage = "Saved to $path") }
+                val path = Exporter.saveToMediaStore(
+                    context = appContext,
+                    bitmap = target,
+                    format = state.exportFormat,
+                    resolution = state.exportResolution
+                )
+                _uiState.update { it.copy(infoMessage = "Saved $path") }
+            } catch (_: OutOfMemoryError) {
+                _uiState.update { it.copy(errorMessage = "Out of memory at ${state.exportResolution.label} export.") }
             } catch (e: Exception) {
                 _uiState.update { it.copy(errorMessage = e.message ?: "Save failed.") }
             }
         }
     }
 
-    fun sharePng(overrideBitmap: Bitmap? = null, onIntentReady: (Intent) -> Unit) {
-        val target = overrideBitmap ?: _uiState.value.resultBitmap ?: return
+    fun shareExport(overrideBitmap: Bitmap? = null, onIntentReady: (Intent) -> Unit) {
+        val state = _uiState.value
+        val target = overrideBitmap ?: state.resultBitmap ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(errorMessage = null, infoMessage = null) }
             try {
-                val intent = Exporter.createShareIntent(appContext, target)
+                val intent = Exporter.createShareIntent(
+                    context = appContext,
+                    bitmap = target,
+                    format = state.exportFormat,
+                    resolution = state.exportResolution
+                )
                 onIntentReady(intent)
+            } catch (_: OutOfMemoryError) {
+                _uiState.update { it.copy(errorMessage = "Out of memory while preparing share file.") }
             } catch (e: Exception) {
                 _uiState.update { it.copy(errorMessage = e.message ?: "Share failed.") }
             }

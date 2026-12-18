@@ -11,10 +11,14 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -38,10 +42,10 @@ import kotlin.math.ceil
 @Composable
 fun CheckerboardBackground(modifier: Modifier = Modifier) {
     val isDark = isSystemInDarkTheme()
-    val light = if (isDark) Color(0xFF2D2D2D) else Color(0xFFE6E6E6)
-    val dark = if (isDark) Color(0xFF222222) else Color(0xFFCFCFCF)
+    val light = if (isDark) Color(0xFF232730) else Color(0xFFECEEF2)
+    val dark = if (isDark) Color(0xFF191C23) else Color(0xFFD8DCE3)
     Canvas(modifier = modifier) {
-        val tile = 10.dp.toPx()
+        val tile = 11.dp.toPx()
         val cols = ceil(size.width / tile).toInt()
         val rows = ceil(size.height / tile).toInt()
         for (r in 0 until rows) {
@@ -65,21 +69,28 @@ fun CompareGrid(
 ) {
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = "Compare all",
-                style = MaterialTheme.typography.titleSmall,
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            Column {
+                Text(
+                    text = "Model comparison",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "Tap any output for full view",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+            }
             OutlinedButton(
                 onClick = onClose,
-                shape = RoundedCornerShape(12.dp)
+                shape = RoundedCornerShape(10.dp)
             ) {
                 Text("Back")
             }
@@ -89,7 +100,7 @@ fun CompareGrid(
         for (rowItems in rows) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 for (item in rowItems) {
                     CompareCell(
@@ -99,7 +110,7 @@ fun CompareGrid(
                     )
                 }
                 if (rowItems.size == 1) {
-                    Box(modifier = Modifier.weight(1f))
+                    Spacer(modifier = Modifier.weight(1f))
                 }
             }
         }
@@ -112,13 +123,14 @@ private fun CompareCell(
     onClick: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(14.dp)
+    val ok = item.bitmap != null
     Column(
         modifier = modifier
             .clip(shape)
             .border(1.dp, MaterialTheme.colorScheme.outline, shape)
             .background(MaterialTheme.colorScheme.surface)
-            .clickable(enabled = item.bitmap != null, onClick = onClick)
+            .clickable(enabled = ok, onClick = onClick)
     ) {
         Box(
             modifier = Modifier
@@ -136,34 +148,44 @@ private fun CompareCell(
                 )
             } else {
                 Text(
-                    text = item.error ?: "pending",
+                    text = item.error ?: "Pending",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     textAlign = TextAlign.Center,
-                    modifier = Modifier.padding(8.dp)
+                    modifier = Modifier.padding(12.dp)
                 )
             }
         }
-        Column(
+        Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .background(MaterialTheme.colorScheme.surface)
-                .padding(horizontal = 8.dp, vertical = 6.dp)
+                .padding(horizontal = 10.dp, vertical = 8.dp),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
         ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                modifier = Modifier.weight(1f)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(7.dp)
+                        .clip(CircleShape)
+                        .background(if (ok) ReadyGreen else MissingAmber)
+                )
+                Text(
+                    text = item.label,
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
             Text(
-                text = item.label,
-                style = MaterialTheme.typography.labelLarge,
-                color = MaterialTheme.colorScheme.onSurface,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            val meta = item.maskResult?.let { "${it.inferenceMs} ms" } ?: (item.error ?: "-")
-            Text(
-                text = meta,
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
+                text = item.maskResult?.let { "${it.inferenceMs} ms" } ?: "-",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
             )
         }
     }
@@ -178,26 +200,35 @@ fun CompareFullscreenView(
     modifier: Modifier = Modifier
 ) {
     val bmp = item.bitmap ?: return
-    val shape = RoundedCornerShape(12.dp)
+    val shape = RoundedCornerShape(14.dp)
     Column(
         modifier = modifier
             .fillMaxWidth()
-            .padding(vertical = 8.dp),
-        verticalArrangement = Arrangement.spacedBy(8.dp)
+            .padding(vertical = 4.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         Row(
             modifier = Modifier.fillMaxWidth(),
             horizontalArrangement = Arrangement.SpaceBetween,
             verticalAlignment = Alignment.CenterVertically
         ) {
-            Text(
-                text = item.label,
-                style = MaterialTheme.typography.titleMedium,
-                color = MaterialTheme.colorScheme.onSurface
-            )
+            Column {
+                Text(
+                    text = item.label,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                item.maskResult?.let { m ->
+                    Text(
+                        text = "load ${m.loadMs} ms · infer ${m.inferenceMs} ms · ${m.width}×${m.height}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+            }
             OutlinedButton(
                 onClick = onClose,
-                shape = shape
+                shape = RoundedCornerShape(10.dp)
             ) {
                 Text("Close")
             }
@@ -220,29 +251,25 @@ fun CompareFullscreenView(
             )
         }
 
-        item.maskResult?.let { m ->
-            Text(
-                text = "load ${m.loadMs} ms | infer ${m.inferenceMs} ms | ${m.width}x${m.height}",
-                style = MaterialTheme.typography.bodySmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-        }
-
         Row(
             modifier = Modifier.fillMaxWidth(),
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
             Button(
                 onClick = { onSave(bmp) },
-                shape = shape,
-                modifier = Modifier.weight(1f)
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
             ) {
                 Text("Save PNG")
             }
             OutlinedButton(
                 onClick = { onShare(bmp) },
-                shape = shape,
-                modifier = Modifier.weight(1f)
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(48.dp)
             ) {
                 Text("Share")
             }
