@@ -245,3 +245,24 @@ fun ImageGlyphIcon(color: Color, modifier: Modifier = Modifier) {
         drawPath(mountain, color, style = Stroke(s, cap = StrokeCap.Round, join = StrokeJoin.Round))
     }
 }
+
+@Composable
+fun BrushIcon(color: Color, modifier: Modifier = Modifier) {
+    Canvas(modifier = modifier) {
+        val s = 1.8.dp.toPx()
+        val w = size.width
+        val h = size.height
+        val handle = Path().apply {
+            moveTo(w * 0.78f, h * 0.16f)
+            lineTo(w * 0.44f, h * 0.56f)
+        }
+        drawPath(handle, color, style = Stroke(s * 1.15f, cap = StrokeCap.Round, join = StrokeJoin.Round))
+        val tip = Path().apply {
+            moveTo(w * 0.46f, h * 0.54f)
+            cubicTo(w * 0.28f, h * 0.56f, w * 0.18f, h * 0.72f, w * 0.18f, h * 0.84f)
+            cubicTo(w * 0.34f, h * 0.84f, w * 0.48f, h * 0.74f, w * 0.48f, h * 0.56f)
+            close()
+        }
+        drawPath(tip, color, style = Stroke(s, cap = StrokeCap.Round, join = StrokeJoin.Round))
+    }
+}

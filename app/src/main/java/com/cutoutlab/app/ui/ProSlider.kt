@@ -8,6 +8,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.shape.CircleShape
@@ -21,11 +22,13 @@ import androidx.compose.runtime.Composable
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.shadow
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import kotlin.math.roundToInt
 
 /**
- * Pro editor slider with circular thumb, crisp track, and round minus/plus stepper buttons.
+ * Refined studio slider with pill track, glowing circular thumb, and round minus/plus steppers.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -41,6 +44,7 @@ fun ProSlider(
     val surfaceVar = MaterialTheme.colorScheme.surfaceVariant
     val outline = MaterialTheme.colorScheme.outline
     val fg = MaterialTheme.colorScheme.onSurface
+    val muted = MaterialTheme.colorScheme.onSurfaceVariant
 
     Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
         Row(
@@ -51,18 +55,23 @@ fun ProSlider(
             Text(
                 text = label,
                 style = MaterialTheme.typography.labelLarge,
-                color = fg
+                color = if (enabled) fg else muted
             )
             Box(
                 modifier = Modifier
-                    .clip(RoundedCornerShape(8.dp))
-                    .background(surfaceVar)
-                    .padding(horizontal = 8.dp, vertical = 2.dp)
+                    .clip(RoundedCornerShape(999.dp))
+                    .background(if (enabled && value != 0) accent.copy(alpha = 0.16f) else surfaceVar)
+                    .border(
+                        width = 1.dp,
+                        color = if (enabled && value != 0) accent.copy(alpha = 0.45f) else outline,
+                        shape = RoundedCornerShape(999.dp)
+                    )
+                    .padding(horizontal = 9.dp, vertical = 2.dp)
             ) {
                 Text(
                     text = if (value > 0 && valueRange.first < 0) "+$value$unitSuffix" else "$value$unitSuffix",
                     style = MaterialTheme.typography.labelSmall,
-                    color = accent
+                    color = if (enabled) accent else muted
                 )
             }
         }
@@ -70,22 +79,25 @@ fun ProSlider(
         Row(
             modifier = Modifier.fillMaxWidth(),
             verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
+            horizontalArrangement = Arrangement.spacedBy(10.dp)
         ) {
+            val canDec = enabled && value > valueRange.first
+            val canInc = enabled && value < valueRange.last
+
             Box(
                 modifier = Modifier
-                    .size(32.dp)
+                    .size(30.dp)
                     .clip(CircleShape)
-                    .background(surfaceVar)
-                    .border(1.dp, outline, CircleShape)
-                    .clickable(enabled = enabled && value > valueRange.first) {
+                    .background(if (canDec) surfaceVar else surfaceVar.copy(alpha = 0.45f))
+                    .border(1.dp, if (canDec) outline else outline.copy(alpha = 0.5f), CircleShape)
+                    .clickable(enabled = canDec) {
                         onValueChange((value - 1).coerceAtLeast(valueRange.first))
                     },
                 contentAlignment = Alignment.Center
             ) {
                 MinusIcon(
-                    color = if (enabled && value > valueRange.first) fg else fg.copy(alpha = 0.3f),
-                    modifier = Modifier.size(16.dp)
+                    color = if (canDec) fg else fg.copy(alpha = 0.28f),
+                    modifier = Modifier.size(14.dp)
                 )
             }
 
@@ -96,35 +108,68 @@ fun ProSlider(
                 enabled = enabled,
                 modifier = Modifier.weight(1f),
                 colors = SliderDefaults.colors(
-                    thumbColor = accent,
+                    thumbColor = Color.White,
                     activeTrackColor = accent,
-                    inactiveTrackColor = outline
+                    inactiveTrackColor = outline.copy(alpha = 0.9f),
+                    disabledActiveTrackColor = muted.copy(alpha = 0.35f),
+                    disabledInactiveTrackColor = outline.copy(alpha = 0.4f)
                 ),
                 thumb = {
                     Box(
                         modifier = Modifier
-                            .size(20.dp)
+                            .size(22.dp)
+                            .shadow(
+                                elevation = if (enabled) 4.dp else 0.dp,
+                                shape = CircleShape,
+                                clip = false
+                            )
                             .clip(CircleShape)
-                            .background(MaterialTheme.colorScheme.onPrimary)
-                            .border(3.dp, accent, CircleShape)
+                            .background(Color.White)
+                            .border(
+                                width = 2.5.dp,
+                                color = if (enabled) accent else muted.copy(alpha = 0.5f),
+                                shape = CircleShape
+                            ),
+                        contentAlignment = Alignment.Center
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(6.dp)
+                                .clip(CircleShape)
+                                .background(if (enabled) accent else muted.copy(alpha = 0.5f))
+                        )
+                    }
+                },
+                track = { sliderState ->
+                    SliderDefaults.Track(
+                        sliderState = sliderState,
+                        modifier = Modifier.height(6.dp),
+                        thumbTrackGapSize = 0.dp,
+                        drawStopIndicator = null,
+                        colors = SliderDefaults.colors(
+                            activeTrackColor = accent,
+                            inactiveTrackColor = outline.copy(alpha = 0.85f),
+                            disabledActiveTrackColor = muted.copy(alpha = 0.35f),
+                            disabledInactiveTrackColor = outline.copy(alpha = 0.4f)
+                        )
                     )
                 }
             )
 
             Box(
                 modifier = Modifier
-                    .size(32.dp)
+                    .size(30.dp)
                     .clip(CircleShape)
-                    .background(surfaceVar)
-                    .border(1.dp, outline, CircleShape)
-                    .clickable(enabled = enabled && value < valueRange.last) {
+                    .background(if (canInc) surfaceVar else surfaceVar.copy(alpha = 0.45f))
+                    .border(1.dp, if (canInc) outline else outline.copy(alpha = 0.5f), CircleShape)
+                    .clickable(enabled = canInc) {
                         onValueChange((value + 1).coerceAtMost(valueRange.last))
                     },
                 contentAlignment = Alignment.Center
             ) {
                 PlusIcon(
-                    color = if (enabled && value < valueRange.last) fg else fg.copy(alpha = 0.3f),
-                    modifier = Modifier.size(16.dp)
+                    color = if (canInc) fg else fg.copy(alpha = 0.28f),
+                    modifier = Modifier.size(14.dp)
                 )
             }
         }

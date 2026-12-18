@@ -10,6 +10,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -68,6 +70,7 @@ import java.util.Locale
 private enum class EditorTab(val label: String) {
     MODELS("Models"),
     REFINE("Refine"),
+    MASK("Mask"),
     CROP("Crop"),
     COMPARE("Compare"),
     EXPORT("Export")
@@ -88,6 +91,9 @@ fun MainScreen(viewModel: MainViewModel) {
 
     var showingOriginal by remember { mutableStateOf(false) }
     var activeTab by remember { mutableStateOf(EditorTab.MODELS) }
+    var canvasScale by remember { mutableFloatStateOf(1f) }
+    var canvasOffsetX by remember { mutableFloatStateOf(0f) }
+    var canvasOffsetY by remember { mutableFloatStateOf(0f) }
 
     var cropLeft by remember { mutableFloatStateOf(0f) }
     var cropTop by remember { mutableFloatStateOf(0f) }
@@ -95,7 +101,7 @@ fun MainScreen(viewModel: MainViewModel) {
     var cropBottom by remember { mutableFloatStateOf(1f) }
     var cropAspect by remember { mutableStateOf(CropAspect.FREE) }
 
-    LaunchedEffect(state.isCropping, state.sourceBitmap) {
+    LaunchedEffect(state.isCropping, state.isMasking, state.sourceBitmap) {
         if (state.isCropping) {
             cropLeft = 0f
             cropTop = 0f
@@ -103,12 +109,17 @@ fun MainScreen(viewModel: MainViewModel) {
             cropBottom = 1f
             cropAspect = CropAspect.FREE
             activeTab = EditorTab.CROP
-        } else if (activeTab == EditorTab.CROP) {
+        } else if (state.isMasking) {
+            activeTab = EditorTab.MASK
+        } else if (activeTab == EditorTab.CROP || activeTab == EditorTab.MASK) {
             activeTab = EditorTab.MODELS
         }
     }
 
-    LaunchedEffect(state.sourceBitmap) {
+    LaunchedEffect(state.sourceBitmap, state.isCropping) {
+        canvasScale = 1f
+        canvasOffsetX = 0f
+        canvasOffsetY = 0f
         if (state.sourceBitmap == null) {
             activeTab = EditorTab.MODELS
         }
@@ -281,26 +292,44 @@ fun MainScreen(viewModel: MainViewModel) {
                             .aspectRatio(imgAspect)
                             .clip(shape)
                             .border(1.dp, MaterialTheme.colorScheme.outline, shape)
-                            .pointerInput(state.resultBitmap, state.isCropping) {
-                                if (state.resultBitmap != null && !state.isCropping) {
-                                    detectTapGestures(
-                                        onPress = {
-                                            showingOriginal = true
-                                            tryAwaitRelease()
-                                            showingOriginal = false
+                            .pointerInput(state.isCropping, state.isMasking) {
+                                if (!state.isCropping && !state.isMasking) {
+                                    detectTransformGestures { _, pan, zoom, _ ->
+                                        val nextScale = (canvasScale * zoom).coerceIn(1f, 5f)
+                                        if (nextScale <= 1.01f) {
+                                            canvasScale = 1f
+                                            canvasOffsetX = 0f
+                                            canvasOffsetY = 0f
+                                        } else {
+                                            val maxX = size.width * (nextScale - 1f) * 0.5f
+                                            val maxY = size.height * (nextScale - 1f) * 0.5f
+                                            canvasScale = nextScale
+                                            canvasOffsetX = (canvasOffsetX + pan.x).coerceIn(-maxX, maxX)
+                                            canvasOffsetY = (canvasOffsetY + pan.y).coerceIn(-maxY, maxY)
                                         }
-                                    )
+                                    }
                                 }
                             },
                         contentAlignment = Alignment.Center
                     ) {
-                        CheckerboardBackground(modifier = Modifier.fillMaxSize())
-                        Image(
-                            bitmap = displayBmp.asImageBitmap(),
-                            contentDescription = "Canvas preview",
-                            contentScale = ContentScale.Fit,
-                            modifier = Modifier.fillMaxSize()
-                        )
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer(
+                                    scaleX = canvasScale,
+                                    scaleY = canvasScale,
+                                    translationX = canvasOffsetX,
+                                    translationY = canvasOffsetY
+                                )
+                        ) {
+                            CheckerboardBackground(modifier = Modifier.fillMaxSize())
+                            Image(
+                                bitmap = displayBmp.asImageBitmap(),
+                                contentDescription = "Canvas preview",
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxSize()
+                            )
+                        }
 
                         if (state.isCropping) {
                             CropOverlay(
@@ -314,6 +343,19 @@ fun MainScreen(viewModel: MainViewModel) {
                                 onTopChange = { cropTop = it },
                                 onRightChange = { cropRight = it },
                                 onBottomChange = { cropBottom = it }
+                            )
+                        }
+
+                        if (state.isMasking) {
+                            MaskBrushOverlay(
+                                overlayBitmap = state.maskOverlayBitmap,
+                                showOverlay = state.showRedMaskOverlay,
+                                brushRadiusPx = state.brushSizePx,
+                                imageWidth = src.width,
+                                imageHeight = src.height,
+                                onStrokeStart = { viewModel.beginMaskStroke() },
+                                onStrokePoint = { nx, ny -> viewModel.paintMaskStrokeAt(nx, ny) },
+                                onStrokeEnd = { viewModel.endMaskStroke() }
                             )
                         }
 
@@ -341,21 +383,67 @@ fun MainScreen(viewModel: MainViewModel) {
                             }
                         }
 
-                        // Tap-hold hint (top-right)
-                        if (state.resultBitmap != null && !state.isBusy && !state.isCropping) {
-                            Box(
+                        // Dedicated Hold-to-Compare button + Zoom reset chip (top-right)
+                        if (!state.isBusy && !state.isCropping) {
+                            Row(
                                 modifier = Modifier
                                     .align(Alignment.TopEnd)
-                                    .padding(8.dp)
-                                    .clip(RoundedCornerShape(8.dp))
-                                    .background(Color.Black.copy(alpha = 0.58f))
-                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                                    .padding(8.dp),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
                             ) {
-                                Text(
-                                    text = if (showingOriginal) "Showing original" else "Hold to compare",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = Color.White.copy(alpha = 0.92f)
-                                )
+                                if (canvasScale > 1.03f) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(Color.Black.copy(alpha = 0.68f))
+                                            .border(1.dp, Color.White.copy(alpha = 0.22f), RoundedCornerShape(999.dp))
+                                            .clickable {
+                                                canvasScale = 1f
+                                                canvasOffsetX = 0f
+                                                canvasOffsetY = 0f
+                                            }
+                                            .padding(horizontal = 9.dp, vertical = 5.dp)
+                                    ) {
+                                        Text(
+                                            text = String.format(Locale.US, "%.1fx · Reset", canvasScale),
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White
+                                        )
+                                    }
+                                }
+                                if (state.resultBitmap != null) {
+                                    Box(
+                                        modifier = Modifier
+                                            .clip(RoundedCornerShape(999.dp))
+                                            .background(
+                                                if (showingOriginal) MaterialTheme.colorScheme.primary
+                                                else Color.Black.copy(alpha = 0.72f)
+                                            )
+                                            .border(
+                                                width = 1.dp,
+                                                color = if (showingOriginal) MaterialTheme.colorScheme.primary
+                                                else Color.White.copy(alpha = 0.25f),
+                                                shape = RoundedCornerShape(999.dp)
+                                            )
+                                            .pointerInput(Unit) {
+                                                detectTapGestures(
+                                                    onPress = {
+                                                        showingOriginal = true
+                                                        tryAwaitRelease()
+                                                        showingOriginal = false
+                                                    }
+                                                )
+                                            }
+                                            .padding(horizontal = 11.dp, vertical = 5.dp)
+                                    ) {
+                                        Text(
+                                            text = if (showingOriginal) "Original" else "Compare",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = Color.White
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -421,6 +509,16 @@ fun MainScreen(viewModel: MainViewModel) {
                             )
                         }
 
+                        EditorTab.MASK -> {
+                            MaskBrushPanel(
+                                state = state,
+                                onSelectErase = { viewModel.setBrushEraseMode(it) },
+                                onBrushSizeChange = { viewModel.setBrushSizePx(it) },
+                                onToggleOverlay = { viewModel.toggleRedMaskOverlay() },
+                                onDone = { viewModel.stopMasking() }
+                            )
+                        }
+
                         EditorTab.CROP -> {
                             val cropW = ((cropRight - cropLeft) * src.width).toInt().coerceAtLeast(1)
                             val cropH = ((cropBottom - cropTop) * src.height).toInt().coerceAtLeast(1)
@@ -452,6 +550,7 @@ fun MainScreen(viewModel: MainViewModel) {
                             ComparePanel(
                                 state = state,
                                 onToggleEngine = { viewModel.toggleCompareEngine(it) },
+                                onSelectVariations = { viewModel.setCompareVariations(it) },
                                 onCompareAll = { viewModel.compareAll() }
                             )
                         }
@@ -474,11 +573,20 @@ fun MainScreen(viewModel: MainViewModel) {
                         activeTab = activeTab,
                         enabled = !state.isBusy,
                         onSelectTab = { tab ->
-                            if (tab == EditorTab.CROP) {
-                                viewModel.startCrop()
-                            } else {
-                                if (state.isCropping) viewModel.cancelCrop()
-                                activeTab = tab
+                            when (tab) {
+                                EditorTab.CROP -> {
+                                    if (state.isMasking) viewModel.stopMasking()
+                                    viewModel.startCrop()
+                                }
+                                EditorTab.MASK -> {
+                                    if (state.isCropping) viewModel.cancelCrop()
+                                    viewModel.startMasking()
+                                }
+                                else -> {
+                                    if (state.isCropping) viewModel.cancelCrop()
+                                    if (state.isMasking) viewModel.stopMasking()
+                                    activeTab = tab
+                                }
                             }
                         }
                     )
@@ -779,12 +887,67 @@ private fun RefinePanel(
 }
 
 @Composable
+private fun MaskBrushPanel(
+    state: MainUiState,
+    onSelectErase: (Boolean) -> Unit,
+    onBrushSizeChange: (Int) -> Unit,
+    onToggleOverlay: () -> Unit,
+    onDone: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            SelectableChip(
+                label = "Erase",
+                selected = state.brushEraseMode,
+                onClick = { onSelectErase(true) },
+                modifier = Modifier.weight(1f)
+            )
+            SelectableChip(
+                label = "Restore",
+                selected = !state.brushEraseMode,
+                onClick = { onSelectErase(false) },
+                modifier = Modifier.weight(1f)
+            )
+            SelectableChip(
+                label = if (state.showRedMaskOverlay) "Red ON" else "Red OFF",
+                selected = state.showRedMaskOverlay,
+                onClick = onToggleOverlay,
+                modifier = Modifier.weight(1f)
+            )
+        }
+        ProSlider(
+            label = "Brush size",
+            value = state.brushSizePx,
+            valueRange = 8..120,
+            unitSuffix = " px",
+            enabled = !state.isBusy,
+            onValueChange = onBrushSizeChange
+        )
+        Button(
+            onClick = onDone,
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(42.dp)
+        ) {
+            Text("Done masking")
+        }
+    }
+}
+
+@Composable
 private fun ComparePanel(
     state: MainUiState,
     onToggleEngine: (EngineId) -> Unit,
+    onSelectVariations: (Int) -> Unit,
     onCompareAll: () -> Unit
 ) {
     val selectedCount = state.compareSelection.count { it in state.availableEngines }
+    val perModel = state.compareVariationsPerModel.coerceIn(1, 4)
+    val totalCards = selectedCount * perModel
     val rows = EngineId.entries.chunked(2)
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Row(
@@ -858,6 +1021,25 @@ private fun ComparePanel(
                 }
             }
         }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Text(
+                text = "Per model",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            listOf(1, 2, 3, 4).forEach { count ->
+                SelectableChip(
+                    label = "${count}×",
+                    selected = perModel == count,
+                    onClick = { onSelectVariations(count) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
         Button(
             onClick = onCompareAll,
             enabled = !state.isBusy && selectedCount > 0,
@@ -867,8 +1049,7 @@ private fun ComparePanel(
                 .height(46.dp)
         ) {
             Text(
-                text = if (selectedCount == 1) "Generate 1 cutout"
-                else "Compare $selectedCount models"
+                text = "Generate $totalCards cutout${if (totalCards > 1) "s" else ""} ($selectedCount × $perModel)"
             )
         }
     }
@@ -1027,6 +1208,7 @@ private fun EditorTabBar(
                 when (tab) {
                     EditorTab.MODELS -> ModelsIcon(tint, iconMod)
                     EditorTab.REFINE -> RefineIcon(tint, iconMod)
+                    EditorTab.MASK -> BrushIcon(tint, iconMod)
                     EditorTab.CROP -> CropIcon(tint, iconMod)
                     EditorTab.COMPARE -> CompareIcon(tint, iconMod)
                     EditorTab.EXPORT -> ExportIcon(tint, iconMod)

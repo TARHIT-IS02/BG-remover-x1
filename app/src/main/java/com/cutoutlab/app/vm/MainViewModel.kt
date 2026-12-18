@@ -44,7 +44,9 @@ data class CompareResult(
     val status: CompareItemStatus = CompareItemStatus.QUEUED,
     val startedAtMs: Long = 0L,
     val estimatedTotalMs: Long = 2200L,
-    val progressText: String = "Queued"
+    val progressText: String = "Queued",
+    val variationIndex: Int = 0,
+    val variationLabel: String = ""
 )
 
 private data class EditorSnapshot(
@@ -80,7 +82,13 @@ data class MainUiState(
     val lastSavedPath: String? = null,
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
+    val isMasking: Boolean = false,
+    val brushEraseMode: Boolean = true,
+    val brushSizePx: Int = 36,
+    val showRedMaskOverlay: Boolean = true,
+    val maskOverlayBitmap: Bitmap? = null,
     val compareSelection: Set<EngineId> = setOf(EngineId.ML_KIT),
+    val compareVariationsPerModel: Int = 4,
     val compareResults: List<CompareResult> = emptyList(),
     val showCompareGrid: Boolean = false,
     val fullscreenCompareItem: CompareResult? = null
@@ -116,6 +124,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private var activeJob: Job? = null
     private val undoStack = ArrayDeque<EditorSnapshot>()
     private val redoStack = ArrayDeque<EditorSnapshot>()
+    private var workingMaskBytes: ByteArray? = null
+    private var workingMaskW: Int = 0
+    private var workingMaskH: Int = 0
 
     init {
         refreshAvailability()
@@ -222,6 +233,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 expandPx = 0,
                 smoothnessPct = 0,
                 isCropping = false,
+                isMasking = false,
+                maskOverlayBitmap = null,
                 isBusy = false,
                 isDownloadingModel = false,
                 downloadProgressPct = null,
@@ -571,6 +584,148 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun setCompareVariations(count: Int) {
+        if (_uiState.value.isBusy) return
+        _uiState.update { it.copy(compareVariationsPerModel = count.coerceIn(1, 4)) }
+    }
+
+    fun startMasking() {
+        val s = _uiState.value
+        val src = s.sourceBitmap ?: return
+        if (s.isBusy) return
+        viewModelScope.launch {
+            val overlay = withContext(Dispatchers.Default) {
+                buildRedOverlay(s.lastMask?.alphaMask, src.width, src.height)
+            }
+            _uiState.update {
+                it.copy(
+                    isMasking = true,
+                    isCropping = false,
+                    showCompareGrid = false,
+                    fullscreenCompareItem = null,
+                    maskOverlayBitmap = overlay,
+                    errorMessage = null
+                )
+            }
+        }
+    }
+
+    fun stopMasking() {
+        _uiState.update { it.copy(isMasking = false) }
+    }
+
+    fun setBrushEraseMode(erase: Boolean) {
+        _uiState.update { it.copy(brushEraseMode = erase) }
+    }
+
+    fun setBrushSizePx(sizePx: Int) {
+        _uiState.update { it.copy(brushSizePx = sizePx.coerceIn(8, 120)) }
+    }
+
+    fun toggleRedMaskOverlay() {
+        _uiState.update { it.copy(showRedMaskOverlay = !it.showRedMaskOverlay) }
+    }
+
+    fun beginMaskStroke() {
+        val s = _uiState.value
+        val src = s.sourceBitmap ?: return
+        pushUndo()
+        val existing = s.lastMask
+        if (existing != null && existing.width == src.width && existing.height == src.height) {
+            workingMaskBytes = existing.alphaMask.copyOf()
+        } else {
+            workingMaskBytes = ByteArray(src.width * src.height) { 255.toByte() }
+        }
+        workingMaskW = src.width
+        workingMaskH = src.height
+    }
+
+    fun paintMaskStrokeAt(normX: Float, normY: Float) {
+        val buf = workingMaskBytes ?: return
+        val w = workingMaskW
+        val h = workingMaskH
+        if (w <= 0 || h <= 0) return
+
+        val s = _uiState.value
+        val cx = (normX.coerceIn(0f, 1f) * (w - 1)).toInt()
+        val cy = (normY.coerceIn(0f, 1f) * (h - 1)).toInt()
+        val r = s.brushSizePx.coerceIn(6, 120)
+        val rSq = r * r
+        val targetVal = if (s.brushEraseMode) 0f else 255f
+
+        val x0 = (cx - r).coerceAtLeast(0)
+        val x1 = (cx + r).coerceAtMost(w - 1)
+        val y0 = (cy - r).coerceAtLeast(0)
+        val y1 = (cy + r).coerceAtMost(h - 1)
+
+        for (y in y0..y1) {
+            val dy = y - cy
+            val dySq = dy * dy
+            val rowOff = y * w
+            for (x in x0..x1) {
+                val dx = x - cx
+                val distSq = dx * dx + dySq
+                if (distSq <= rSq) {
+                    val norm = kotlin.math.sqrt(distSq.toFloat()) / r.toFloat()
+                    // Soft brush falloff near the rim for hair-friendly blending.
+                    val strength = if (norm < 0.65f) 1f else (1f - (norm - 0.65f) / 0.35f).coerceIn(0f, 1f)
+                    val cur = (buf[rowOff + x].toInt() and 0xFF).toFloat()
+                    val blended = (cur + (targetVal - cur) * strength).toInt().coerceIn(0, 255)
+                    buf[rowOff + x] = blended.toByte()
+                }
+            }
+        }
+    }
+
+    fun endMaskStroke() {
+        val buf = workingMaskBytes ?: return
+        val w = workingMaskW
+        val h = workingMaskH
+        workingMaskBytes = null
+        val s = _uiState.value
+        val src = s.sourceBitmap ?: return
+        val updatedMask = (s.lastMask ?: MaskResult(buf, w, h, 0L, 0L)).copy(
+            alphaMask = buf,
+            width = w,
+            height = h
+        )
+        viewModelScope.launch {
+            val (cutout, overlay) = withContext(Dispatchers.Default) {
+                val bmp = MaskOps.applyAlphaMask(
+                    src = src,
+                    alphaMask = updatedMask.alphaMask,
+                    featherPx = s.featherPx,
+                    expandPx = s.expandPx,
+                    smoothnessPct = s.smoothnessPct
+                )
+                val ov = buildRedOverlay(updatedMask.alphaMask, w, h)
+                bmp to ov
+            }
+            _uiState.update {
+                it.copy(
+                    lastMask = updatedMask,
+                    resultBitmap = cutout,
+                    maskOverlayBitmap = overlay,
+                    lastSavedPath = null
+                )
+            }
+        }
+    }
+
+    private fun buildRedOverlay(alpha: ByteArray?, w: Int, h: Int): Bitmap? {
+        if (alpha == null || w <= 0 || h <= 0 || alpha.size < w * h) return null
+        val pixels = IntArray(w * h)
+        val redMaskBase = 0x00EF4444
+        for (i in 0 until w * h) {
+            val fg = alpha[i].toInt() and 0xFF
+            val bgRatio = 255 - fg
+            // Semi-transparent red highlight proportional to removed area
+            val a = ((bgRatio * 145) / 255).coerceIn(0, 150)
+            pixels[i] = (a shl 24) or redMaskBase
+        }
+        return Bitmap.createBitmap(pixels, w, h, Bitmap.Config.ARGB_8888)
+    }
+
     fun toggleCompareEngine(id: EngineId) {
         if (_uiState.value.isBusy) return
         if (id !in _uiState.value.availableEngines) return
@@ -597,21 +752,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        val totalEstMs = selectedList.sumOf { estimateMsFor(it) }
-        val initialCards = selectedList.map { id ->
-            CompareResult(
-                engineId = id,
-                label = id.displayName,
-                bitmap = null,
-                maskResult = null,
-                error = null,
-                status = CompareItemStatus.QUEUED,
-                startedAtMs = 0L,
-                estimatedTotalMs = estimateMsFor(id),
-                progressText = "Queued"
-            )
+        val perModel = _uiState.value.compareVariationsPerModel.coerceIn(1, 4)
+        // Distinct edge-refinement profiles so every variation is genuinely useful for fine hair & glow effects.
+        val presets = listOf(
+            Triple("Raw", Triple(0, 0, 0), "Full raw mask"),
+            Triple("Soft Hair", Triple(2, 0, 35), "Soft hair & glow"),
+            Triple("Tight Edge", Triple(1, -1, 50), "Tight clean edge"),
+            Triple("Crisp Halo", Triple(3, 1, 25), "Preserve halo")
+        ).take(perModel)
+
+        val initialCards = mutableListOf<CompareResult>()
+        for (id in selectedList) {
+            for ((vIdx, preset) in presets.withIndex()) {
+                initialCards.add(
+                    CompareResult(
+                        engineId = id,
+                        label = "${id.displayName} · ${preset.first}",
+                        bitmap = null,
+                        maskResult = null,
+                        error = null,
+                        status = CompareItemStatus.QUEUED,
+                        startedAtMs = 0L,
+                        estimatedTotalMs = if (vIdx == 0) estimateMsFor(id) else 450L,
+                        progressText = "Queued · ${preset.third}",
+                        variationIndex = vIdx,
+                        variationLabel = preset.first
+                    )
+                )
+            }
         }
 
+        val totalEstMs = selectedList.sumOf { estimateMsFor(it) + (perModel - 1) * 450L }
         activeJob?.cancel()
         activeJob = viewModelScope.launch {
             closeAllEngines()
@@ -619,79 +790,106 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 it.copy(
                     isBusy = true,
                     isCropping = false,
+                    isMasking = false,
                     showCompareGrid = true,
                     fullscreenCompareItem = null,
-                    compareResults = initialCards,
+                    compareResults = initialCards.toList(),
                     errorMessage = null,
                     infoMessage = null,
                     lastSavedPath = null,
                     processingStartedMs = SystemClock.elapsedRealtime(),
                     estimatedTotalMs = totalEstMs,
-                    statusText = "Generating ${selectedList.size} cutout${if (selectedList.size > 1) "s" else ""}"
+                    statusText = "Generating ${initialCards.size} cutout${if (initialCards.size > 1) "s" else ""}"
                 )
             }
 
             val items = initialCards.toMutableList()
-            val s = _uiState.value
+            var cardCursor = 0
 
-            for ((idx, id) in selectedList.withIndex()) {
-                val cardStart = SystemClock.elapsedRealtime()
-                items[idx] = items[idx].copy(
+            for (id in selectedList) {
+                val baseStart = SystemClock.elapsedRealtime()
+                items[cardCursor] = items[cardCursor].copy(
                     status = CompareItemStatus.RUNNING,
-                    startedAtMs = cardStart,
-                    progressText = "Analyzing subject..."
+                    startedAtMs = baseStart,
+                    progressText = "Analyzing subject (100%)..."
                 )
                 _uiState.update {
                     it.copy(
                         compareResults = items.toList(),
-                        statusText = "Running ${idx + 1}/${selectedList.size} · ${id.displayName}"
+                        statusText = "Running ${id.displayName} · ${cardCursor + 1}/${items.size}"
                     )
                 }
 
                 val engine = engines.getValue(id)
-                try {
+                val baseMask: MaskResult? = try {
                     activeEngineId = id
-                    val mask = engine.segment(src)
-                    items[idx] = items[idx].copy(progressText = "Refining edges...")
-                    _uiState.update { it.copy(compareResults = items.toList()) }
-
-                    val cutout = withContext(Dispatchers.Default) {
-                        MaskOps.applyAlphaMask(
-                            src = src,
-                            alphaMask = mask.alphaMask,
-                            featherPx = s.featherPx,
-                            expandPx = s.expandPx,
-                            smoothnessPct = s.smoothnessPct
+                    engine.segment(src)
+                } catch (e: OutOfMemoryError) {
+                    for (v in 0 until perModel) {
+                        items[cardCursor + v] = items[cardCursor + v].copy(
+                            status = CompareItemStatus.ERROR,
+                            error = "Out of memory",
+                            progressText = "Failed"
                         )
                     }
-                    items[idx] = items[idx].copy(
-                        bitmap = cutout,
-                        maskResult = mask,
-                        error = null,
-                        status = CompareItemStatus.DONE,
-                        progressText = "Done"
-                    )
-                } catch (_: OutOfMemoryError) {
-                    items[idx] = items[idx].copy(
-                        bitmap = null,
-                        maskResult = null,
-                        error = "Out of memory",
-                        status = CompareItemStatus.ERROR,
-                        progressText = "Failed"
-                    )
+                    _uiState.update { it.copy(compareResults = items.toList()) }
+                    null
                 } catch (e: Exception) {
-                    items[idx] = items[idx].copy(
-                        bitmap = null,
-                        maskResult = null,
-                        error = e.message ?: "Failed",
-                        status = CompareItemStatus.ERROR,
-                        progressText = "Failed"
-                    )
+                    for (v in 0 until perModel) {
+                        items[cardCursor + v] = items[cardCursor + v].copy(
+                            status = CompareItemStatus.ERROR,
+                            error = e.message ?: "Failed",
+                            progressText = "Failed"
+                        )
+                    }
+                    _uiState.update { it.copy(compareResults = items.toList()) }
+                    null
                 } finally {
                     engine.close()
                     activeEngineId = null
                 }
-                _uiState.update { it.copy(compareResults = items.toList()) }
+
+                if (baseMask != null) {
+                    for ((vIdx, preset) in presets.withIndex()) {
+                        val slot = cardCursor + vIdx
+                        val vStart = SystemClock.elapsedRealtime()
+                        if (vIdx > 0) {
+                            items[slot] = items[slot].copy(
+                                status = CompareItemStatus.RUNNING,
+                                startedAtMs = vStart,
+                                progressText = "Refining · ${preset.first}"
+                            )
+                            _uiState.update { it.copy(compareResults = items.toList()) }
+                        }
+                        try {
+                            val (fPx, ePx, sPct) = preset.second
+                            val cutout = withContext(Dispatchers.Default) {
+                                MaskOps.applyAlphaMask(
+                                    src = src,
+                                    alphaMask = baseMask.alphaMask,
+                                    featherPx = fPx,
+                                    expandPx = ePx,
+                                    smoothnessPct = sPct
+                                )
+                            }
+                            items[slot] = items[slot].copy(
+                                bitmap = cutout,
+                                maskResult = baseMask,
+                                error = null,
+                                status = CompareItemStatus.DONE,
+                                progressText = "Done"
+                            )
+                        } catch (_: OutOfMemoryError) {
+                            items[slot] = items[slot].copy(
+                                status = CompareItemStatus.ERROR,
+                                error = "Out of memory",
+                                progressText = "Failed"
+                            )
+                        }
+                        _uiState.update { it.copy(compareResults = items.toList()) }
+                    }
+                }
+                cardCursor += perModel
             }
 
             _uiState.update {

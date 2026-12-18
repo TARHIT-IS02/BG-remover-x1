@@ -107,13 +107,42 @@ class EdgeSamEngine(private val context: Context) : SegEngine {
             }
         }
 
-        // 2. Run decoder on 5 high-signal positive points (center + 4 inner quadrants) for speed + accuracy.
+        // 2. Full-power prompting: multi-point (center FG + outer corner BG negatives)
+        // plus dense 3x3 positive grid so the entire subject is captured cleanly.
+        val multiPointSets: List<List<Triple<Float, Float, Float>>> = listOf(
+            // Set A: center + upper/lower FG, 4 outer corners BG
+            listOf(
+                Triple(0.50f, 0.50f, 1f),
+                Triple(0.50f, 0.32f, 1f),
+                Triple(0.50f, 0.68f, 1f),
+                Triple(0.05f, 0.05f, 0f),
+                Triple(0.95f, 0.05f, 0f),
+                Triple(0.05f, 0.95f, 0f),
+                Triple(0.95f, 0.95f, 0f)
+            ),
+            // Set B: 5-point center cross FG, 4 outer corners BG
+            listOf(
+                Triple(0.50f, 0.50f, 1f),
+                Triple(0.36f, 0.50f, 1f),
+                Triple(0.64f, 0.50f, 1f),
+                Triple(0.50f, 0.36f, 1f),
+                Triple(0.50f, 0.64f, 1f),
+                Triple(0.04f, 0.04f, 0f),
+                Triple(0.96f, 0.04f, 0f),
+                Triple(0.04f, 0.96f, 0f),
+                Triple(0.96f, 0.96f, 0f)
+            )
+        )
         val candidates = listOf(
             0.50f to 0.50f,
-            0.35f to 0.35f,
-            0.65f to 0.35f,
-            0.35f to 0.65f,
-            0.65f to 0.65f
+            0.50f to 0.30f,
+            0.50f to 0.70f,
+            0.30f to 0.50f,
+            0.70f to 0.50f,
+            0.33f to 0.33f,
+            0.67f to 0.33f,
+            0.33f to 0.67f,
+            0.67f to 0.67f
         )
         var bestScore = Float.NEGATIVE_INFINITY
         var bestMask: FloatArray? = null
@@ -184,6 +213,88 @@ class EdgeSamEngine(private val context: Context) : SegEngine {
             }
 
             try {
+                // First try multi-point FG+BG prompts for whole-subject accuracy.
+                for (pts in multiPointSets) {
+                    val n = pts.size.toLong()
+                    val coordsTensor = if (coordsInputName != null) {
+                        if (coordsIsInt64) {
+                            val arr = LongArray(pts.size * 2)
+                            for (i in pts.indices) {
+                                arr[i * 2] = (pts[i].first * letterbox.contentWidth).toLong()
+                                arr[i * 2 + 1] = (pts[i].second * letterbox.contentHeight).toLong()
+                            }
+                            OnnxTensor.createTensor(env, LongBuffer.wrap(arr), longArrayOf(1L, n, 2L))
+                        } else {
+                            val arr = FloatArray(pts.size * 2)
+                            for (i in pts.indices) {
+                                arr[i * 2] = pts[i].first * letterbox.contentWidth.toFloat()
+                                arr[i * 2 + 1] = pts[i].second * letterbox.contentHeight.toFloat()
+                            }
+                            OnnxTensor.createTensor(env, FloatBuffer.wrap(arr), longArrayOf(1L, n, 2L))
+                        }
+                    } else null
+
+                    val labelsTensor = if (labelsInputName != null) {
+                        if (labelsIsInt64) {
+                            val arr = LongArray(pts.size) { pts[it].third.toLong() }
+                            OnnxTensor.createTensor(env, LongBuffer.wrap(arr), longArrayOf(1L, n))
+                        } else {
+                            val arr = FloatArray(pts.size) { pts[it].third }
+                            OnnxTensor.createTensor(env, FloatBuffer.wrap(arr), longArrayOf(1L, n))
+                        }
+                    } else null
+
+                    try {
+                        val feed = LinkedHashMap<String, OnnxTensor>()
+                        feed[embInputName] = embTensor
+                        if (coordsInputName != null && coordsTensor != null) feed[coordsInputName] = coordsTensor
+                        if (labelsInputName != null && labelsTensor != null) feed[labelsInputName] = labelsTensor
+                        if (maskInputName != null && zeroMaskTensor != null) feed[maskInputName] = zeroMaskTensor
+                        if (hasMaskInputName != null && hasMaskTensor != null) feed[hasMaskInputName] = hasMaskTensor
+                        if (origSizeInputName != null && origSizeTensor != null) feed[origSizeInputName] = origSizeTensor
+
+                        dec.run(feed).use { results ->
+                            val maskOpt = results.get(masksOutName)
+                            val maskTensor = (if (maskOpt.isPresent) maskOpt.get() else results.get(0)) as? OnnxTensor
+                                ?: return@use
+                            val maskShape = OnnxSessionFactory.extractShape(maskTensor)
+                            val maskH = if (maskShape.size >= 2) maskShape[maskShape.size - 2].toInt() else 256
+                            val maskW = if (maskShape.size >= 1) maskShape[maskShape.size - 1].toInt() else 256
+                            val numMasks = if (maskShape.size >= 3) maskShape[maskShape.size - 3].toInt().coerceAtLeast(1) else 1
+                            val allMaskData = OnnxSessionFactory.extractFloatArray(maskTensor)
+                            val scores = if (scoresOutName != null) {
+                                (results.get(scoresOutName).orElse(null) as? OnnxTensor)
+                                    ?.let { OnnxSessionFactory.extractFloatArray(it) }
+                            } else null
+
+                            val planeSize = maskW * maskH
+                            val validW = ((letterbox.contentWidth.toFloat() / targetSize) * maskW).toInt().coerceIn(1, maskW)
+                            val validH = ((letterbox.contentHeight.toFloat() / targetSize) * maskH).toInt().coerceIn(1, maskH)
+
+                            for (m in 0 until numMasks) {
+                                val offset = m * planeSize
+                                if (offset + planeSize > allMaskData.size) break
+                                val plane = allMaskData.copyOfRange(offset, offset + planeSize)
+                                val probPlane = MaskOps.toUnitProbability(plane)
+                                val iouScore = scores?.getOrNull(m)?.coerceIn(0f, 1f) ?: 0.5f
+                                // Slight bonus (+15%) for multi-point whole-subject masks.
+                                val combined = scoreCandidate(probPlane, maskW, maskH, validW, validH, iouScore) * 1.15f
+                                if (combined > bestScore) {
+                                    bestScore = combined
+                                    bestMask = probPlane
+                                    bestMaskW = maskW
+                                    bestMaskH = maskH
+                                }
+                            }
+                        }
+                    } catch (_: Throwable) {
+                        // Model export may only accept single-point prompt; continue to 3x3 single-point sweep.
+                    } finally {
+                        coordsTensor?.close()
+                        labelsTensor?.close()
+                    }
+                }
+
                 for ((nx, ny) in candidates) {
                     val px = nx * letterbox.contentWidth.toFloat()
                     val py = ny * letterbox.contentHeight.toFloat()

@@ -22,7 +22,6 @@ enum class ExportFormat(
     val supportsAlpha: Boolean
 ) {
     PNG("PNG", "png", "image/png", true),
-    JPG("JPG", "jpg", "image/jpeg", false),
     WEBP("WebP", "webp", "image/webp", true)
 }
 
@@ -78,7 +77,6 @@ object Exporter {
     private fun compressBitmap(bitmap: Bitmap, format: ExportFormat, out: java.io.OutputStream) {
         val ok = when (format) {
             ExportFormat.PNG -> bitmap.compress(Bitmap.CompressFormat.PNG, 100, out)
-            ExportFormat.JPG -> bitmap.compress(Bitmap.CompressFormat.JPEG, 95, out)
             ExportFormat.WEBP -> {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     bitmap.compress(Bitmap.CompressFormat.WEBP_LOSSLESS, 100, out)
