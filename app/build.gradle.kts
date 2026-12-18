@@ -75,6 +75,7 @@ dependencies {
     implementation(libs.kotlinx.coroutines.android)
 
     implementation(libs.onnxruntime.android)
+    implementation(libs.litert)
     implementation(libs.mlkit.subject.segmentation)
     implementation(libs.play.services.base)
 }

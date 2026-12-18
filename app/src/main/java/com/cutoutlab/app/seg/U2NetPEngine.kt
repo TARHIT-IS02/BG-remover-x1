@@ -8,45 +8,81 @@ import android.graphics.Bitmap
 import android.os.SystemClock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import org.tensorflow.lite.Interpreter
 import java.io.File
 
 class U2NetPEngine(private val context: Context) : SegEngine {
 
     override val name: String = EngineId.U2NETP.displayName
 
-    private var session: OrtSession? = null
+    private var onnxSession: OrtSession? = null
+    private var tfliteInterpreter: Interpreter? = null
     private var lastLoadMs: Long = 0L
 
     override suspend fun isAvailable(): Boolean = withContext(Dispatchers.IO) {
-        OnnxSessionFactory.listOnnxFilesInAssetDir(context, ASSET_DIR).isNotEmpty()
+        TfliteHelper.listTfliteFilesInAssetDir(context, ASSET_DIR).isNotEmpty() ||
+            OnnxSessionFactory.listOnnxFilesInAssetDir(context, ASSET_DIR).isNotEmpty()
     }
 
     override suspend fun load() {
-        if (session != null) return
+        if (tfliteInterpreter != null || onnxSession != null) return
         val start = SystemClock.elapsedRealtime()
         withContext(Dispatchers.Default) {
-            val onnxFiles = OnnxSessionFactory.listOnnxFilesInAssetDir(context, ASSET_DIR)
-            if (onnxFiles.isEmpty()) {
-                error("U2NetP model missing in assets/$ASSET_DIR/")
+            val tfliteFiles = TfliteHelper.listTfliteFilesInAssetDir(context, ASSET_DIR)
+            if (tfliteFiles.isNotEmpty()) {
+                val assetPath = "$ASSET_DIR/${tfliteFiles.first()}"
+                tfliteInterpreter = TfliteHelper.createInterpreter(context, assetPath)
+                return@withContext
             }
-            val cacheDir = OnnxSessionFactory.copyAssetDirToCache(context, ASSET_DIR)
-            val modelFile = File(cacheDir, onnxFiles.first())
-            val env = OrtEnvironment.getEnvironment()
-            session = OnnxSessionFactory.createSession(env, modelFile)
+            val onnxFiles = OnnxSessionFactory.listOnnxFilesInAssetDir(context, ASSET_DIR)
+            if (onnxFiles.isNotEmpty()) {
+                val cacheDir = OnnxSessionFactory.copyAssetDirToCache(context, ASSET_DIR)
+                val modelFile = File(cacheDir, onnxFiles.first())
+                val env = OrtEnvironment.getEnvironment()
+                onnxSession = OnnxSessionFactory.createSession(env, modelFile)
+                return@withContext
+            }
+            error("U2NetP model missing in assets/$ASSET_DIR/")
         }
         lastLoadMs = SystemClock.elapsedRealtime() - start
     }
 
     override suspend fun segment(src: Bitmap): MaskResult = withContext(Dispatchers.Default) {
-        val hadSession = session != null
+        val hadSession = tfliteInterpreter != null || onnxSession != null
         if (!hadSession) {
             load()
         }
         val loadMs = if (!hadSession) lastLoadMs else 0L
-        val activeSession = session ?: error("U2NetP session is not loaded.")
-        val env = OrtEnvironment.getEnvironment()
 
         val start = SystemClock.elapsedRealtime()
+        val alphaBytes = when {
+            tfliteInterpreter != null -> {
+                val (raw, outW, outH) = TfliteHelper.runSegmentation(
+                    interpreter = tfliteInterpreter!!,
+                    src = src,
+                    defaultSize = DEFAULT_SIZE,
+                    mean = ImageOps.IMAGENET_MEAN,
+                    std = ImageOps.IMAGENET_STD
+                )
+                val normalized = MaskOps.minMaxNormalize(raw)
+                MaskOps.resizeFloatMaskToBytes(normalized, outW, outH, src.width, src.height)
+            }
+            onnxSession != null -> runOnnx(onnxSession!!, src)
+            else -> error("U2NetP engine is not loaded.")
+        }
+        val inferMs = SystemClock.elapsedRealtime() - start
+
+        MaskResult(
+            alphaMask = alphaBytes,
+            width = src.width,
+            height = src.height,
+            inferenceMs = inferMs,
+            loadMs = loadMs
+        )
+    }
+
+    private fun runOnnx(activeSession: OrtSession, src: Bitmap): ByteArray {
+        val env = OrtEnvironment.getEnvironment()
         val inputName = activeSession.inputNames.firstOrNull()
             ?: error("U2NetP model has no input tensor.")
         val outputNames = activeSession.outputNames
@@ -68,7 +104,7 @@ class U2NetPEngine(private val context: Context) : SegEngine {
         )
         if (resized !== src) resized.recycle()
 
-        val alphaBytes = OnnxTensor.createTensor(
+        return OnnxTensor.createTensor(
             env,
             inputBuffer,
             longArrayOf(1L, 3L, modelH.toLong(), modelW.toLong())
@@ -84,32 +120,23 @@ class U2NetPEngine(private val context: Context) : SegEngine {
                 val expected = outH * outW
                 val plane = if (raw.size >= expected) raw.copyOf(expected) else raw
                 val normalized = MaskOps.minMaxNormalize(plane)
-                MaskOps.resizeFloatMaskToBytes(
-                    src = normalized,
-                    srcW = outW,
-                    srcH = outH,
-                    dstW = src.width,
-                    dstH = src.height
-                )
+                MaskOps.resizeFloatMaskToBytes(normalized, outW, outH, src.width, src.height)
             }
         }
-        val inferMs = SystemClock.elapsedRealtime() - start
-
-        MaskResult(
-            alphaMask = alphaBytes,
-            width = src.width,
-            height = src.height,
-            inferenceMs = inferMs,
-            loadMs = loadMs
-        )
     }
 
     override fun close() {
         try {
-            session?.close()
+            tfliteInterpreter?.close()
         } catch (_: Exception) {
         } finally {
-            session = null
+            tfliteInterpreter = null
+        }
+        try {
+            onnxSession?.close()
+        } catch (_: Exception) {
+        } finally {
+            onnxSession = null
         }
     }
 
