@@ -67,25 +67,27 @@ object OnnxSessionFactory {
         return targetDir
     }
 
-    fun createSession(env: OrtEnvironment, modelFile: File): OrtSession {
+    fun createSession(env: OrtEnvironment, modelFile: File, forceCpu: Boolean = false): OrtSession {
         require(modelFile.exists() && modelFile.length() > 0L) {
             "Model file missing or empty: ${modelFile.name}"
         }
         val numThreads = Runtime.getRuntime().availableProcessors().coerceIn(2, 4)
-        // Prefer NNAPI when available; safely fall back to CPU on any device/operator failure.
-        return try {
-            OrtSession.SessionOptions().use { options ->
-                options.setIntraOpNumThreads(numThreads)
-                options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
-                options.addNnapi()
-                env.createSession(modelFile.absolutePath, options)
+        if (!forceCpu) {
+            try {
+                return OrtSession.SessionOptions().use { options ->
+                    options.setIntraOpNumThreads(numThreads)
+                    options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.BASIC_OPT)
+                    options.addNnapi()
+                    env.createSession(modelFile.absolutePath, options)
+                }
+            } catch (_: Throwable) {
+                // Fall through to CPU session
             }
-        } catch (_: Throwable) {
-            OrtSession.SessionOptions().use { options ->
-                options.setIntraOpNumThreads(numThreads)
-                options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
-                env.createSession(modelFile.absolutePath, options)
-            }
+        }
+        return OrtSession.SessionOptions().use { options ->
+            options.setIntraOpNumThreads(numThreads)
+            options.setOptimizationLevel(OrtSession.SessionOptions.OptLevel.ALL_OPT)
+            env.createSession(modelFile.absolutePath, options)
         }
     }
 
@@ -103,6 +105,11 @@ object OnnxSessionFactory {
         } else {
             defaultHeight to defaultWidth
         }
+    }
+
+    fun isInt64Input(nodeInfo: NodeInfo?): Boolean {
+        val tensorInfo = nodeInfo?.info as? TensorInfo ?: return false
+        return tensorInfo.type == ai.onnxruntime.OnnxJavaType.INT64
     }
 
     fun extractFloatArray(tensor: OnnxTensor): FloatArray {

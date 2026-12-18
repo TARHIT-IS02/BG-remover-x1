@@ -10,6 +10,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.nio.FloatBuffer
+import java.nio.LongBuffer
 import kotlin.math.hypot
 
 class EdgeSamEngine(private val context: Context) : SegEngine {
@@ -18,6 +19,8 @@ class EdgeSamEngine(private val context: Context) : SegEngine {
 
     private var encoderSession: OrtSession? = null
     private var decoderSession: OrtSession? = null
+    private var encoderFile: File? = null
+    private var decoderFile: File? = null
     private var lastLoadMs: Long = 0L
 
     override suspend fun isAvailable(): Boolean = withContext(Dispatchers.IO) {
@@ -28,10 +31,7 @@ class EdgeSamEngine(private val context: Context) : SegEngine {
     private fun findEncoderAndDecoder(files: List<String>): Pair<String, String>? {
         val encoder = files.firstOrNull { it.contains("encoder", ignoreCase = true) }
         val decoder = files.firstOrNull { it.contains("decoder", ignoreCase = true) }
-        if (encoder != null && decoder != null) {
-            return encoder to decoder
-        }
-        return null
+        return if (encoder != null && decoder != null) encoder to decoder else null
     }
 
     override suspend fun load() {
@@ -42,10 +42,16 @@ class EdgeSamEngine(private val context: Context) : SegEngine {
             val pair = findEncoderAndDecoder(files)
                 ?: error("EdgeSAM encoder/decoder .onnx files missing in assets/$ASSET_DIR/")
             val cacheDir = OnnxSessionFactory.copyAssetDirToCache(context, ASSET_DIR)
+            val encF = File(cacheDir, pair.first)
+            val decF = File(cacheDir, pair.second)
+            encoderFile = encF
+            decoderFile = decF
+
             val env = OrtEnvironment.getEnvironment()
-            val enc = OnnxSessionFactory.createSession(env, File(cacheDir, pair.first))
+            // Start with CPU ALL_OPT for EdgeSAM because many Android NNAPI drivers fail on SAM ops.
+            val enc = OnnxSessionFactory.createSession(env, encF, forceCpu = true)
             val dec = try {
-                OnnxSessionFactory.createSession(env, File(cacheDir, pair.second))
+                OnnxSessionFactory.createSession(env, decF, forceCpu = true)
             } catch (e: Throwable) {
                 enc.close()
                 throw e
@@ -101,8 +107,14 @@ class EdgeSamEngine(private val context: Context) : SegEngine {
             }
         }
 
-        // 2. Run decoder on center point plus 3x3 positive grid
-        val candidates = buildCandidatePoints()
+        // 2. Run decoder on 5 high-signal positive points (center + 4 inner quadrants) for speed + accuracy.
+        val candidates = listOf(
+            0.50f to 0.50f,
+            0.35f to 0.35f,
+            0.65f to 0.35f,
+            0.35f to 0.65f,
+            0.65f to 0.65f
+        )
         var bestScore = Float.NEGATIVE_INFINITY
         var bestMask: FloatArray? = null
         var bestMaskW = 0
@@ -117,6 +129,10 @@ class EdgeSamEngine(private val context: Context) : SegEngine {
         val maskInputName = decInputs.firstOrNull { it.equals("mask_input", ignoreCase = true) }
         val hasMaskInputName = decInputs.firstOrNull { it.contains("has_mask", ignoreCase = true) }
         val origSizeInputName = decInputs.firstOrNull { it.contains("orig_im", ignoreCase = true) }
+
+        val coordsIsInt64 = coordsInputName != null && OnnxSessionFactory.isInt64Input(dec.inputInfo[coordsInputName])
+        val labelsIsInt64 = labelsInputName != null && OnnxSessionFactory.isInt64Input(dec.inputInfo[labelsInputName])
+        val origSizeIsInt64 = origSizeInputName != null && OnnxSessionFactory.isInt64Input(dec.inputInfo[origSizeInputName])
 
         val decOutputs = dec.outputNames
         val masksOutName = decOutputs.firstOrNull { it.contains("mask", ignoreCase = true) }
@@ -150,11 +166,19 @@ class EdgeSamEngine(private val context: Context) : SegEngine {
                 null
             }
             val origSizeTensor = if (origSizeInputName != null) {
-                OnnxTensor.createTensor(
-                    env,
-                    FloatBuffer.wrap(floatArrayOf(targetSize.toFloat(), targetSize.toFloat())),
-                    longArrayOf(2L)
-                )
+                if (origSizeIsInt64) {
+                    OnnxTensor.createTensor(
+                        env,
+                        LongBuffer.wrap(longArrayOf(targetSize.toLong(), targetSize.toLong())),
+                        longArrayOf(2L)
+                    )
+                } else {
+                    OnnxTensor.createTensor(
+                        env,
+                        FloatBuffer.wrap(floatArrayOf(targetSize.toFloat(), targetSize.toFloat())),
+                        longArrayOf(2L)
+                    )
+                }
             } else {
                 null
             }
@@ -164,16 +188,37 @@ class EdgeSamEngine(private val context: Context) : SegEngine {
                     val px = nx * letterbox.contentWidth.toFloat()
                     val py = ny * letterbox.contentHeight.toFloat()
 
-                    val coordsBuf = FloatBuffer.wrap(floatArrayOf(px, py))
-                    val labelsBuf = FloatBuffer.wrap(floatArrayOf(1f))
-
                     val coordsTensor = if (coordsInputName != null) {
-                        OnnxTensor.createTensor(env, coordsBuf, longArrayOf(1L, 1L, 2L))
+                        if (coordsIsInt64) {
+                            OnnxTensor.createTensor(
+                                env,
+                                LongBuffer.wrap(longArrayOf(px.toLong(), py.toLong())),
+                                longArrayOf(1L, 1L, 2L)
+                            )
+                        } else {
+                            OnnxTensor.createTensor(
+                                env,
+                                FloatBuffer.wrap(floatArrayOf(px, py)),
+                                longArrayOf(1L, 1L, 2L)
+                            )
+                        }
                     } else {
                         null
                     }
                     val labelsTensor = if (labelsInputName != null) {
-                        OnnxTensor.createTensor(env, labelsBuf, longArrayOf(1L, 1L))
+                        if (labelsIsInt64) {
+                            OnnxTensor.createTensor(
+                                env,
+                                LongBuffer.wrap(longArrayOf(1L)),
+                                longArrayOf(1L, 1L)
+                            )
+                        } else {
+                            OnnxTensor.createTensor(
+                                env,
+                                FloatBuffer.wrap(floatArrayOf(1f)),
+                                longArrayOf(1L, 1L)
+                            )
+                        }
                     } else {
                         null
                     }
@@ -181,24 +226,15 @@ class EdgeSamEngine(private val context: Context) : SegEngine {
                     try {
                         val feed = LinkedHashMap<String, OnnxTensor>()
                         feed[embInputName] = embTensor
-                        if (coordsInputName != null && coordsTensor != null) {
-                            feed[coordsInputName] = coordsTensor
-                        }
-                        if (labelsInputName != null && labelsTensor != null) {
-                            feed[labelsInputName] = labelsTensor
-                        }
-                        if (maskInputName != null && zeroMaskTensor != null) {
-                            feed[maskInputName] = zeroMaskTensor
-                        }
-                        if (hasMaskInputName != null && hasMaskTensor != null) {
-                            feed[hasMaskInputName] = hasMaskTensor
-                        }
-                        if (origSizeInputName != null && origSizeTensor != null) {
-                            feed[origSizeInputName] = origSizeTensor
-                        }
+                        if (coordsInputName != null && coordsTensor != null) feed[coordsInputName] = coordsTensor
+                        if (labelsInputName != null && labelsTensor != null) feed[labelsInputName] = labelsTensor
+                        if (maskInputName != null && zeroMaskTensor != null) feed[maskInputName] = zeroMaskTensor
+                        if (hasMaskInputName != null && hasMaskTensor != null) feed[hasMaskInputName] = hasMaskTensor
+                        if (origSizeInputName != null && origSizeTensor != null) feed[origSizeInputName] = origSizeTensor
 
                         dec.run(feed).use { results ->
-                            val maskTensor = results.get(masksOutName).orElse(null) as? OnnxTensor
+                            val maskOpt = results.get(masksOutName)
+                            val maskTensor = (if (maskOpt.isPresent) maskOpt.get() else results.get(0)) as? OnnxTensor
                                 ?: return@use
                             val maskShape = OnnxSessionFactory.extractShape(maskTensor)
                             val maskH = if (maskShape.size >= 2) maskShape[maskShape.size - 2].toInt() else 256
@@ -271,20 +307,6 @@ class EdgeSamEngine(private val context: Context) : SegEngine {
         )
     }
 
-    private fun buildCandidatePoints(): List<Pair<Float, Float>> {
-        val pts = mutableListOf(0.5f to 0.5f)
-        val coords = floatArrayOf(0.25f, 0.5f, 0.75f)
-        for (y in coords) {
-            for (x in coords) {
-                pts.add(x to y)
-            }
-        }
-        return pts
-    }
-
-    /**
-     * Ranks candidate mask by `iouScore * centrality * saneAreaFactor` (target area: 5%..95%).
-     */
     private fun scoreCandidate(
         prob: FloatArray,
         maskW: Int,

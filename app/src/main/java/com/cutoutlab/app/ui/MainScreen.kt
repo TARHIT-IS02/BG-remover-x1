@@ -1,10 +1,10 @@
 package com.cutoutlab.app.ui
 
 import android.content.Intent
+import android.os.SystemClock
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.PickVisualMediaRequest
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -13,6 +13,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
@@ -27,14 +28,13 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
-import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Slider
-import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.runtime.Composable
@@ -42,19 +42,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
-import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
-import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.asImageBitmap
-import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -64,8 +60,18 @@ import com.cutoutlab.app.io.ExportFormat
 import com.cutoutlab.app.io.ExportResolution
 import com.cutoutlab.app.io.Exporter
 import com.cutoutlab.app.seg.EngineId
+import com.cutoutlab.app.vm.MainUiState
 import com.cutoutlab.app.vm.MainViewModel
-import kotlin.math.roundToInt
+import kotlinx.coroutines.delay
+import java.util.Locale
+
+private enum class EditorTab(val label: String) {
+    MODELS("Models"),
+    REFINE("Refine"),
+    CROP("Crop"),
+    COMPARE("Compare"),
+    EXPORT("Export")
+}
 
 private fun EngineId.roleLabel(): String = when (this) {
     EngineId.ML_KIT -> "Auto subject"
@@ -79,7 +85,9 @@ private fun EngineId.roleLabel(): String = when (this) {
 fun MainScreen(viewModel: MainViewModel) {
     val state by viewModel.uiState.collectAsState()
     val context = LocalContext.current
+
     var showingOriginal by remember { mutableStateOf(false) }
+    var activeTab by remember { mutableStateOf(EditorTab.MODELS) }
 
     var cropLeft by remember { mutableFloatStateOf(0f) }
     var cropTop by remember { mutableFloatStateOf(0f) }
@@ -94,6 +102,15 @@ fun MainScreen(viewModel: MainViewModel) {
             cropRight = 1f
             cropBottom = 1f
             cropAspect = CropAspect.FREE
+            activeTab = EditorTab.CROP
+        } else if (activeTab == EditorTab.CROP) {
+            activeTab = EditorTab.MODELS
+        }
+    }
+
+    LaunchedEffect(state.sourceBitmap) {
+        if (state.sourceBitmap == null) {
+            activeTab = EditorTab.MODELS
         }
     }
 
@@ -105,445 +122,759 @@ fun MainScreen(viewModel: MainViewModel) {
         }
     }
 
-    val openPicker = {
-        picker.launch(
-            PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
-        )
+    val openGallery: () -> Unit = {
+        picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+    }
+
+    val shareBitmap: (android.graphics.Bitmap?) -> Unit = { overrideBmp ->
+        viewModel.shareExport(overrideBmp) { intent ->
+            val chooser = Intent.createChooser(intent, "Share ${state.exportFormat.label}")
+            context.startActivity(chooser)
+        }
     }
 
     Scaffold(
+        containerColor = MaterialTheme.colorScheme.background,
         topBar = {
             TopAppBar(
-                title = {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .padding(end = 16.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = "CutOut Lab",
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onBackground
-                        )
-                        val count = state.availableEngines.size
-                        Box(
-                            modifier = Modifier
-                                .clip(RoundedCornerShape(8.dp))
-                                .background(MaterialTheme.colorScheme.surfaceVariant)
-                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(8.dp))
-                                .padding(horizontal = 8.dp, vertical = 4.dp)
-                        ) {
-                            Text(
-                                text = "$count / 4 ready",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
+                colors = TopAppBarDefaults.topAppBarColors(
+                    containerColor = MaterialTheme.colorScheme.surface,
+                    titleContentColor = MaterialTheme.colorScheme.onSurface
+                ),
+                navigationIcon = {
+                    if (state.sourceBitmap != null) {
+                        ToolbarIconButton(
+                            onClick = { viewModel.goHome() },
+                            enabled = !state.isBusy,
+                            modifier = Modifier.padding(start = 8.dp)
+                        ) { tint ->
+                            HomeIcon(color = tint, modifier = Modifier.size(19.dp))
                         }
                     }
                 },
-                colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = MaterialTheme.colorScheme.background,
-                    titleContentColor = MaterialTheme.colorScheme.onBackground
-                )
+                title = {
+                    Text(
+                        text = "CutOut Lab",
+                        style = MaterialTheme.typography.titleMedium,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
+                },
+                actions = {
+                    if (state.sourceBitmap != null) {
+                        ToolbarIconButton(
+                            onClick = { viewModel.undo() },
+                            enabled = state.canUndo && !state.isBusy
+                        ) { tint ->
+                            UndoIcon(color = tint, modifier = Modifier.size(19.dp))
+                        }
+                        Spacer(modifier = Modifier.size(4.dp))
+                        ToolbarIconButton(
+                            onClick = { viewModel.redo() },
+                            enabled = state.canRedo && !state.isBusy
+                        ) { tint ->
+                            RedoIcon(color = tint, modifier = Modifier.size(19.dp))
+                        }
+                        Spacer(modifier = Modifier.size(8.dp))
+                    } else {
+                        Box(
+                            modifier = Modifier
+                                .padding(end = 14.dp)
+                                .clip(RoundedCornerShape(999.dp))
+                                .background(MaterialTheme.colorScheme.surfaceVariant)
+                                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(999.dp))
+                                .padding(horizontal = 10.dp, vertical = 4.dp)
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(6.dp)
+                                        .clip(CircleShape)
+                                        .background(
+                                            if (state.availableEngines.isNotEmpty()) ReadyGreen
+                                            else MissingAmber
+                                        )
+                                )
+                                Text(
+                                    text = "${state.availableEngines.size}/4 ready",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
+                    }
+                }
             )
-        },
-        containerColor = MaterialTheme.colorScheme.background
+        }
     ) { innerPadding ->
+        val src = state.sourceBitmap
+
         Column(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding)
-                .padding(horizontal = 16.dp)
-                .verticalScroll(rememberScrollState()),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (state.isBusy || state.isDownloadingModel) {
-                val pct = state.downloadProgressPct
-                if (pct != null && state.isDownloadingModel) {
-                    LinearProgressIndicator(
-                        progress = { (pct / 100f).coerceIn(0f, 1f) },
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(2.dp)),
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
-                } else {
-                    LinearProgressIndicator(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(3.dp)
-                            .clip(RoundedCornerShape(2.dp)),
-                        color = MaterialTheme.colorScheme.primary,
-                        trackColor = MaterialTheme.colorScheme.surfaceVariant
-                    )
-                }
-            }
-
-            state.statusText?.let { status ->
-                StatusBanner(
-                    text = status,
-                    accent = MaterialTheme.colorScheme.primary,
-                    bg = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
-                )
-            }
-
-            state.errorMessage?.let { err ->
-                StatusBanner(
-                    text = err,
-                    accent = MaterialTheme.colorScheme.error,
-                    bg = MaterialTheme.colorScheme.error.copy(alpha = 0.12f)
-                )
-            }
-
-            state.infoMessage?.let { msg ->
-                StatusBanner(
-                    text = msg,
-                    accent = ReadyGreen,
-                    bg = ReadyGreen.copy(alpha = 0.12f)
-                )
-            }
-
-            val src = state.sourceBitmap
             if (src == null) {
-                EmptyStudioView(
-                    availableEngines = state.availableEngines,
-                    selectedEngine = state.selectedEngine,
+                HomeEmptyState(
+                    state = state,
+                    onPickPhoto = openGallery,
                     onSelectEngine = { viewModel.selectEngine(it) },
-                    onSelectImage = openPicker
+                    modifier = Modifier.fillMaxSize()
                 )
             } else if (state.fullscreenCompareItem != null) {
-                CompareFullscreenView(
-                    item = state.fullscreenCompareItem!!,
-                    onSave = { bmp -> viewModel.saveExport(bmp) },
-                    onShare = { bmp ->
-                        viewModel.shareExport(bmp) { intent ->
-                            context.startActivity(Intent.createChooser(intent, "Share ${state.exportFormat.label}"))
-                        }
-                    },
-                    onClose = { viewModel.closeCompareFullscreen() }
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 12.dp)
+                ) {
+                    CompareFullscreenView(
+                        item = state.fullscreenCompareItem!!,
+                        onSave = { bmp -> viewModel.saveExport(bmp) },
+                        onShare = { bmp -> shareBitmap(bmp) },
+                        onClose = { viewModel.closeCompareFullscreen() }
+                    )
+                }
             } else if (state.showCompareGrid) {
-                CompareGrid(
-                    results = state.compareResults,
-                    onItemClick = { viewModel.openCompareItem(it) },
-                    onClose = { viewModel.closeCompareGrid() }
-                )
+                Column(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalScroll(rememberScrollState())
+                        .padding(horizontal = 16.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    if (state.isBusy) {
+                        ProcessingBanner(state = state)
+                    }
+                    CompareGrid(
+                        results = state.compareResults,
+                        onItemClick = { item -> viewModel.openCompareItem(item) },
+                        onClose = { viewModel.closeCompareGrid() }
+                    )
+                }
             } else {
-                // Full transparent canvas matching the exact current image aspect ratio (updates on crop!)
-                val imageAspect = (src.width.toFloat() / src.height.toFloat()).coerceAtLeast(0.25f)
-                val hasResult = state.resultBitmap != null
-                val activeBitmap = if (hasResult && !showingOriginal) state.resultBitmap!! else src
-                val canvasShape = RoundedCornerShape(14.dp)
-
+                // Full-bleed Studio Artboard Canvas
                 Box(
                     modifier = Modifier
+                        .weight(1f)
                         .fillMaxWidth()
-                        .aspectRatio(imageAspect)
-                        .clip(canvasShape)
-                        .border(1.dp, MaterialTheme.colorScheme.outline, canvasShape)
-                        .pointerInput(state.resultBitmap, state.isCropping) {
-                            if (state.resultBitmap != null && !state.isCropping) {
-                                detectTapGestures(
-                                    onPress = {
-                                        showingOriginal = true
-                                        tryAwaitRelease()
-                                        showingOriginal = false
-                                    }
-                                )
-                            }
-                        },
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
                     contentAlignment = Alignment.Center
                 ) {
-                    // Always render transparent checkerboard behind the image on the canvas
-                    CheckerboardBackground(modifier = Modifier.fillMaxSize())
-                    Image(
-                        bitmap = activeBitmap.asImageBitmap(),
-                        contentDescription = if (showingOriginal) "Original image" else "Canvas",
-                        contentScale = ContentScale.FillBounds,
-                        modifier = Modifier.fillMaxSize()
-                    )
-
-                    if (state.isCropping) {
-                        CropOverlay(
-                            imageAspect = imageAspect,
-                            left = cropLeft,
-                            top = cropTop,
-                            right = cropRight,
-                            bottom = cropBottom,
-                            activeAspect = cropAspect,
-                            onLeftChange = { cropLeft = it },
-                            onTopChange = { cropTop = it },
-                            onRightChange = { cropRight = it },
-                            onBottomChange = { cropBottom = it }
-                        )
+                    val imgAspect = (src.width.toFloat() / src.height.toFloat()).coerceIn(0.25f, 4f)
+                    val displayBmp = if (showingOriginal || state.resultBitmap == null || state.isCropping) {
+                        src
                     } else {
-                        Box(
-                            modifier = Modifier
-                                .align(Alignment.TopStart)
-                                .padding(8.dp)
-                                .clip(RoundedCornerShape(6.dp))
-                                .background(Color.Black.copy(alpha = 0.62f))
-                                .padding(horizontal = 8.dp, vertical = 3.dp)
-                        ) {
-                            Text(
-                                text = when {
-                                    hasResult && showingOriginal -> "Original"
-                                    hasResult -> state.lastEngineId?.displayName ?: "Cutout"
-                                    else -> "${src.width}×${src.height}"
-                                },
-                                style = MaterialTheme.typography.labelSmall,
-                                color = Color.White
+                        state.resultBitmap!!
+                    }
+                    val shape = RoundedCornerShape(14.dp)
+
+                    Box(
+                        modifier = Modifier
+                            .aspectRatio(imgAspect)
+                            .clip(shape)
+                            .border(1.dp, MaterialTheme.colorScheme.outline, shape)
+                            .pointerInput(state.resultBitmap, state.isCropping) {
+                                if (state.resultBitmap != null && !state.isCropping) {
+                                    detectTapGestures(
+                                        onPress = {
+                                            showingOriginal = true
+                                            tryAwaitRelease()
+                                            showingOriginal = false
+                                        }
+                                    )
+                                }
+                            },
+                        contentAlignment = Alignment.Center
+                    ) {
+                        CheckerboardBackground(modifier = Modifier.fillMaxSize())
+                        Image(
+                            bitmap = displayBmp.asImageBitmap(),
+                            contentDescription = "Canvas preview",
+                            contentScale = ContentScale.Fit,
+                            modifier = Modifier.fillMaxSize()
+                        )
+
+                        if (state.isCropping) {
+                            CropOverlay(
+                                imageAspect = imgAspect,
+                                left = cropLeft,
+                                top = cropTop,
+                                right = cropRight,
+                                bottom = cropBottom,
+                                activeAspect = cropAspect,
+                                onLeftChange = { cropLeft = it },
+                                onTopChange = { cropTop = it },
+                                onRightChange = { cropRight = it },
+                                onBottomChange = { cropBottom = it }
                             )
+                        }
+
+                        // Subtle canvas info pill (top-left)
+                        if (!state.isBusy && !state.isDownloadingModel && !state.isCropping) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopStart)
+                                    .padding(8.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.Black.copy(alpha = 0.58f))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                val engineText = state.lastEngineId?.displayName
+                                val label = when {
+                                    showingOriginal -> "Original"
+                                    engineText != null -> "$engineText · ${src.width}×${src.height}"
+                                    else -> "${src.width}×${src.height}"
+                                }
+                                Text(
+                                    text = label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White
+                                )
+                            }
+                        }
+
+                        // Tap-hold hint (top-right)
+                        if (state.resultBitmap != null && !state.isBusy && !state.isCropping) {
+                            Box(
+                                modifier = Modifier
+                                    .align(Alignment.TopEnd)
+                                    .padding(8.dp)
+                                    .clip(RoundedCornerShape(8.dp))
+                                    .background(Color.Black.copy(alpha = 0.58f))
+                                    .padding(horizontal = 8.dp, vertical = 4.dp)
+                            ) {
+                                Text(
+                                    text = if (showingOriginal) "Showing original" else "Hold to compare",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = Color.White.copy(alpha = 0.92f)
+                                )
+                            }
+                        }
+
+                        // Centered Artboard Processing Overlay with live elapsed / estimated timer
+                        if (state.isBusy || state.isDownloadingModel) {
+                            ArtboardLoadingOverlay(state = state)
                         }
                     }
                 }
 
-                // Canvas metrics bar
-                Row(
+                // Inline banners (saved / error / info)
+                if (state.lastSavedPath != null) {
+                    SavedSuccessBanner(
+                        path = state.lastSavedPath!!,
+                        onHome = { viewModel.goHome() },
+                        onNewPhoto = openGallery,
+                        onDismiss = { viewModel.dismissSavedBanner() },
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+                    )
+                } else if (state.errorMessage != null) {
+                    StatusStrip(
+                        text = state.errorMessage!!,
+                        isError = true,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+                    )
+                } else if (state.infoMessage != null) {
+                    StatusStrip(
+                        text = state.infoMessage!!,
+                        isError = false,
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 4.dp)
+                    )
+                }
+
+                // Active Tool Panel
+                Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 2.dp),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(
+                            width = 1.dp,
+                            color = MaterialTheme.colorScheme.outline,
+                            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp)
+                        )
+                        .padding(horizontal = 14.dp, vertical = 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
-                    val metaText = if (hasResult && state.lastMask != null) {
-                        val m = state.lastMask!!
-                        "load ${m.loadMs} ms · infer ${m.inferenceMs} ms · ${src.width}×${src.height} px"
-                    } else {
-                        "Canvas ${src.width}×${src.height} px"
-                    }
-                    Text(
-                        text = metaText,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                    if (hasResult && !state.isCropping) {
-                        Text(
-                            text = "Hold to compare",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                }
+                    when (activeTab) {
+                        EditorTab.MODELS -> {
+                            ModelsPanel(
+                                state = state,
+                                onSelectEngine = { viewModel.selectEngine(it) },
+                                onRemoveBg = { viewModel.removeBackground() }
+                            )
+                        }
 
-                if (state.isCropping) {
-                    val cropW = ((cropRight - cropLeft) * src.width).toInt().coerceAtLeast(1)
-                    val cropH = ((cropBottom - cropTop) * src.height).toInt().coerceAtLeast(1)
-                    CropControlsPanel(
-                        activeAspect = cropAspect,
-                        onSelectAspect = { aspect ->
-                            cropAspect = aspect
-                            if (aspect.ratio != null) {
-                                val r = fitCropRectToAspect(imageAspect, aspect.ratio)
-                                cropLeft = r[0]
-                                cropTop = r[1]
-                                cropRight = r[2]
-                                cropBottom = r[3]
+                        EditorTab.REFINE -> {
+                            RefinePanel(
+                                state = state,
+                                onFeatherChange = { viewModel.setFeatherPx(it) },
+                                onExpandChange = { viewModel.setExpandPx(it) },
+                                onSmoothnessChange = { viewModel.setSmoothnessPct(it) },
+                                onReset = { viewModel.resetRefinement() }
+                            )
+                        }
+
+                        EditorTab.CROP -> {
+                            val cropW = ((cropRight - cropLeft) * src.width).toInt().coerceAtLeast(1)
+                            val cropH = ((cropBottom - cropTop) * src.height).toInt().coerceAtLeast(1)
+                            val imgAspect = (src.width.toFloat() / src.height.toFloat()).coerceAtLeast(0.01f)
+                            CropControlsPanel(
+                                activeAspect = cropAspect,
+                                onSelectAspect = { aspect ->
+                                    cropAspect = aspect
+                                    if (aspect.ratio != null) {
+                                        val rect = fitCropRectToAspect(imgAspect, aspect.ratio)
+                                        cropLeft = rect[0]
+                                        cropTop = rect[1]
+                                        cropRight = rect[2]
+                                        cropBottom = rect[3]
+                                    }
+                                },
+                                cropW = cropW,
+                                cropH = cropH,
+                                onApply = {
+                                    viewModel.applyCrop(cropLeft, cropTop, cropRight, cropBottom)
+                                },
+                                onCancel = {
+                                    viewModel.cancelCrop()
+                                }
+                            )
+                        }
+
+                        EditorTab.COMPARE -> {
+                            ComparePanel(
+                                state = state,
+                                onCompareAll = { viewModel.compareAll() }
+                            )
+                        }
+
+                        EditorTab.EXPORT -> {
+                            ExportPanel(
+                                state = state,
+                                srcWidth = src.width,
+                                srcHeight = src.height,
+                                onSelectFormat = { viewModel.selectExportFormat(it) },
+                                onSelectResolution = { viewModel.selectExportResolution(it) },
+                                onSave = { viewModel.saveExport() },
+                                onShare = { shareBitmap(null) }
+                            )
+                        }
+                    }
+
+                    // Bottom Sectioned Toolbar
+                    EditorTabBar(
+                        activeTab = activeTab,
+                        enabled = !state.isBusy,
+                        onSelectTab = { tab ->
+                            if (tab == EditorTab.CROP) {
+                                viewModel.startCrop()
                             } else {
-                                cropLeft = 0f
-                                cropTop = 0f
-                                cropRight = 1f
-                                cropBottom = 1f
+                                if (state.isCropping) viewModel.cancelCrop()
+                                activeTab = tab
                             }
-                        },
-                        cropW = cropW,
-                        cropH = cropH,
-                        onApply = { viewModel.applyCrop(cropLeft, cropTop, cropRight, cropBottom) },
-                        onCancel = { viewModel.cancelCrop() }
+                        }
                     )
-                } else {
-                    // Models Section
-                    SectionCard(title = "Segmentation model") {
-                        EngineCardsGrid(
-                            selectedEngine = state.selectedEngine,
-                            availableEngines = state.availableEngines,
-                            enabled = !state.isBusy,
-                            onSelect = { viewModel.selectEngine(it) }
-                        )
-                    }
+                }
+            }
+        }
+    }
+}
 
-                    // Tools & Actions Section
-                    SectionCard(title = "Tools") {
-                        Button(
-                            onClick = { viewModel.removeBackground() },
-                            enabled = !state.isBusy && state.selectedEngine in state.availableEngines,
-                            shape = RoundedCornerShape(12.dp),
-                            colors = ButtonDefaults.buttonColors(
-                                containerColor = MaterialTheme.colorScheme.primary,
-                                contentColor = MaterialTheme.colorScheme.onPrimary
-                            ),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .height(48.dp)
-                        ) {
-                            Text(
-                                text = "Remove background · ${state.selectedEngine.displayName}",
-                                style = MaterialTheme.typography.labelLarge
+@Composable
+internal fun SectionCard(
+    title: String,
+    trailing: (@Composable () -> Unit)? = null,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.background)
+            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleSmall,
+                color = MaterialTheme.colorScheme.onSurface
+            )
+            if (trailing != null) {
+                trailing()
+            }
+        }
+        content()
+    }
+}
+
+@Composable
+private fun ToolbarIconButton(
+    onClick: () -> Unit,
+    enabled: Boolean = true,
+    modifier: Modifier = Modifier,
+    icon: @Composable (Color) -> Unit
+) {
+    val fg = if (enabled) MaterialTheme.colorScheme.onSurface
+    else MaterialTheme.colorScheme.onSurface.copy(alpha = 0.3f)
+    Box(
+        modifier = modifier
+            .size(36.dp)
+            .clip(CircleShape)
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .border(1.dp, MaterialTheme.colorScheme.outline, CircleShape)
+            .clickable(enabled = enabled, onClick = onClick),
+        contentAlignment = Alignment.Center
+    ) {
+        icon(fg)
+    }
+}
+
+@Composable
+private fun HomeEmptyState(
+    state: MainUiState,
+    onPickPhoto: () -> Unit,
+    onSelectEngine: (EngineId) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Column(
+        modifier = modifier
+            .verticalScroll(rememberScrollState())
+            .padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(14.dp)
+    ) {
+        // Hero picker card
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(220.dp)
+                .clip(RoundedCornerShape(18.dp))
+                .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(18.dp))
+                .clickable(enabled = !state.isBusy, onClick = onPickPhoto),
+            contentAlignment = Alignment.Center
+        ) {
+            CheckerboardBackground(modifier = Modifier.fillMaxSize())
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .background(MaterialTheme.colorScheme.surface.copy(alpha = 0.55f))
+            )
+            Column(
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(10.dp),
+                modifier = Modifier.padding(24.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(56.dp)
+                        .clip(RoundedCornerShape(16.dp))
+                        .background(MaterialTheme.colorScheme.primaryContainer)
+                        .border(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.4f), RoundedCornerShape(16.dp)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    ImageGlyphIcon(
+                        color = MaterialTheme.colorScheme.primary,
+                        modifier = Modifier.size(28.dp)
+                    )
+                }
+                Text(
+                    text = "Open a photo",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = "On-device cutout · PNG, JPG, WebP up to 4K",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+                Button(
+                    onClick = onPickPhoto,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.padding(top = 4.dp)
+                ) {
+                    Text("Choose photo")
+                }
+            }
+        }
+
+        if (state.errorMessage != null) {
+            StatusStrip(text = state.errorMessage, isError = true)
+        }
+
+        SectionCard(title = "Engines") {
+            EngineGrid(
+                selectedEngine = state.selectedEngine,
+                availableEngines = state.availableEngines,
+                enabled = !state.isBusy,
+                onSelectEngine = onSelectEngine
+            )
+        }
+    }
+}
+
+@Composable
+private fun EngineGrid(
+    selectedEngine: EngineId,
+    availableEngines: Set<EngineId>,
+    enabled: Boolean,
+    onSelectEngine: (EngineId) -> Unit
+) {
+    val rows = EngineId.entries.chunked(2)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        for (row in rows) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                for (id in row) {
+                    val ready = id in availableEngines
+                    val selected = id == selectedEngine && ready
+                    val shape = RoundedCornerShape(12.dp)
+                    Column(
+                        modifier = Modifier
+                            .weight(1f)
+                            .clip(shape)
+                            .background(
+                                if (selected) MaterialTheme.colorScheme.primaryContainer
+                                else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
                             )
-                        }
-
+                            .border(
+                                width = if (selected) 1.5.dp else 1.dp,
+                                color = if (selected) MaterialTheme.colorScheme.primary
+                                else MaterialTheme.colorScheme.outline,
+                                shape = shape
+                            )
+                            .clickable(enabled = ready && enabled) { onSelectEngine(id) }
+                            .padding(horizontal = 10.dp, vertical = 9.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp)
+                    ) {
                         Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            OutlinedButton(
-                                onClick = { viewModel.startCrop() },
-                                enabled = !state.isBusy,
-                                shape = RoundedCornerShape(12.dp),
+                            Box(
                                 modifier = Modifier
-                                    .weight(1f)
-                                    .height(44.dp)
-                            ) {
-                                Text("Crop")
-                            }
-                            OutlinedButton(
-                                onClick = { viewModel.compareAll() },
-                                enabled = !state.isBusy && state.availableEngines.isNotEmpty(),
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(44.dp)
-                            ) {
-                                Text("Compare")
-                            }
-                            OutlinedButton(
-                                onClick = openPicker,
-                                enabled = !state.isBusy,
-                                shape = RoundedCornerShape(12.dp),
-                                modifier = Modifier
-                                    .weight(1f)
-                                    .height(44.dp)
-                            ) {
-                                Text("Photo")
-                            }
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (ready) ReadyGreen else MissingAmber)
+                            )
+                            Text(
+                                text = id.displayName,
+                                style = MaterialTheme.typography.labelLarge,
+                                color = if (ready) MaterialTheme.colorScheme.onSurface
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
                         }
-                    }
-
-                    // Edge Refinement + Export Section
-                    if (hasResult) {
-                        val (outW, outH) = Exporter.computeOutputDimensions(
-                            srcWidth = src.width,
-                            srcHeight = src.height,
-                            resolution = state.exportResolution
+                        Text(
+                            text = if (ready) id.roleLabel() else "model missing",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1
                         )
-
-                        SectionCard(title = "Edge refine") {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "Feather",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    color = MaterialTheme.colorScheme.onSurface
-                                )
-                                Text(
-                                    text = "${state.featherPx} px",
-                                    style = MaterialTheme.typography.labelMedium,
-                                    color = MaterialTheme.colorScheme.primary
-                                )
-                            }
-                            Slider(
-                                value = state.featherPx.toFloat(),
-                                onValueChange = { viewModel.setFeatherPx(it.roundToInt()) },
-                                valueRange = 0f..4f,
-                                steps = 3,
-                                colors = SliderDefaults.colors(
-                                    thumbColor = MaterialTheme.colorScheme.primary,
-                                    activeTrackColor = MaterialTheme.colorScheme.primary
-                                )
-                            )
-                        }
-
-                        SectionCard(title = "Export · ${outW}×${outH} px · ${state.exportFormat.label}") {
-                            Text(
-                                text = "Format",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                ExportFormat.entries.forEach { fmt ->
-                                    SelectableChip(
-                                        label = fmt.label,
-                                        selected = state.exportFormat == fmt,
-                                        onClick = { viewModel.selectExportFormat(fmt) },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                            }
-
-                            Text(
-                                text = "Resolution",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                ExportResolution.entries.forEach { res ->
-                                    SelectableChip(
-                                        label = res.label,
-                                        selected = state.exportResolution == res,
-                                        onClick = { viewModel.selectExportResolution(res) },
-                                        modifier = Modifier.weight(1f)
-                                    )
-                                }
-                            }
-
-                            if (!state.exportFormat.supportsAlpha) {
-                                Text(
-                                    text = "JPG does not support transparency (white background applied).",
-                                    style = MaterialTheme.typography.bodySmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.spacedBy(8.dp)
-                            ) {
-                                Button(
-                                    onClick = { viewModel.saveExport() },
-                                    enabled = !state.isBusy,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                ) {
-                                    Text("Save ${state.exportFormat.label}")
-                                }
-                                OutlinedButton(
-                                    onClick = {
-                                        viewModel.shareExport { intent ->
-                                            context.startActivity(
-                                                Intent.createChooser(intent, "Share ${state.exportFormat.label}")
-                                            )
-                                        }
-                                    },
-                                    enabled = !state.isBusy,
-                                    shape = RoundedCornerShape(12.dp),
-                                    modifier = Modifier
-                                        .weight(1f)
-                                        .height(48.dp)
-                                ) {
-                                    Text("Share")
-                                }
-                            }
-                        }
                     }
                 }
             }
+        }
+    }
+}
 
-            Spacer(modifier = Modifier.height(16.dp))
+@Composable
+private fun ModelsPanel(
+    state: MainUiState,
+    onSelectEngine: (EngineId) -> Unit,
+    onRemoveBg: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        EngineGrid(
+            selectedEngine = state.selectedEngine,
+            availableEngines = state.availableEngines,
+            enabled = !state.isBusy,
+            onSelectEngine = onSelectEngine
+        )
+        Button(
+            onClick = onRemoveBg,
+            enabled = !state.isBusy && state.selectedEngine in state.availableEngines,
+            shape = RoundedCornerShape(12.dp),
+            colors = ButtonDefaults.buttonColors(
+                containerColor = MaterialTheme.colorScheme.primary
+            ),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(46.dp)
+        ) {
+            Text(
+                text = "Remove background · ${state.selectedEngine.displayName}",
+                style = MaterialTheme.typography.labelLarge
+            )
+        }
+    }
+}
+
+@Composable
+private fun RefinePanel(
+    state: MainUiState,
+    onFeatherChange: (Int) -> Unit,
+    onExpandChange: (Int) -> Unit,
+    onSmoothnessChange: (Int) -> Unit,
+    onReset: () -> Unit
+) {
+    val hasMask = state.lastMask != null
+    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = if (hasMask) "Edge refinement" else "Run a model first to refine edges",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            if (hasMask && (state.featherPx != 0 || state.expandPx != 0 || state.smoothnessPct != 0)) {
+                TextButton(onClick = onReset) {
+                    Text("Reset", style = MaterialTheme.typography.labelMedium)
+                }
+            }
+        }
+        ProSlider(
+            label = "Feather",
+            value = state.featherPx,
+            valueRange = 0..10,
+            unitSuffix = " px",
+            enabled = hasMask && !state.isBusy,
+            onValueChange = onFeatherChange
+        )
+        ProSlider(
+            label = "Expand / Contract",
+            value = state.expandPx,
+            valueRange = -10..10,
+            unitSuffix = " px",
+            enabled = hasMask && !state.isBusy,
+            onValueChange = onExpandChange
+        )
+        ProSlider(
+            label = "Smoothness",
+            value = state.smoothnessPct,
+            valueRange = 0..100,
+            unitSuffix = "%",
+            enabled = hasMask && !state.isBusy,
+            onValueChange = onSmoothnessChange
+        )
+    }
+}
+
+@Composable
+private fun ComparePanel(
+    state: MainUiState,
+    onCompareAll: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+            text = "Run all ready engines (${state.availableEngines.size}/4) sequentially on this photo and compare outputs side by side.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant
+        )
+        Button(
+            onClick = onCompareAll,
+            enabled = !state.isBusy && state.availableEngines.isNotEmpty(),
+            shape = RoundedCornerShape(12.dp),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(46.dp)
+        ) {
+            Text("Compare all ready models")
+        }
+    }
+}
+
+@Composable
+private fun ExportPanel(
+    state: MainUiState,
+    srcWidth: Int,
+    srcHeight: Int,
+    onSelectFormat: (ExportFormat) -> Unit,
+    onSelectResolution: (ExportResolution) -> Unit,
+    onSave: () -> Unit,
+    onShare: () -> Unit
+) {
+    val (outW, outH) = Exporter.computeOutputDimensions(srcWidth, srcHeight, state.exportResolution)
+    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Format",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "${outW}×${outH} px · ${if (state.exportFormat.supportsAlpha) "Transparent" else "White bg"}",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            ExportFormat.entries.forEach { fmt ->
+                SelectableChip(
+                    label = fmt.label,
+                    selected = state.exportFormat == fmt,
+                    onClick = { onSelectFormat(fmt) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            ExportResolution.entries.forEach { res ->
+                SelectableChip(
+                    label = res.label,
+                    selected = state.exportResolution == res,
+                    onClick = { onSelectResolution(res) },
+                    modifier = Modifier.weight(1f)
+                )
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = onShare,
+                enabled = !state.isBusy,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp)
+            ) {
+                Text("Share")
+            }
+            Button(
+                onClick = onSave,
+                enabled = !state.isBusy,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .weight(1.4f)
+                    .height(44.dp)
+            ) {
+                Text("Save ${state.exportFormat.label}")
+            }
         }
     }
 }
@@ -570,7 +901,7 @@ private fun SelectableChip(
                 shape = shape
             )
             .clickable(onClick = onClick)
-            .padding(vertical = 9.dp),
+            .padding(vertical = 7.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
@@ -584,241 +915,236 @@ private fun SelectableChip(
 }
 
 @Composable
-private fun EmptyStudioView(
-    availableEngines: Set<EngineId>,
-    selectedEngine: EngineId,
-    onSelectEngine: (EngineId) -> Unit,
-    onSelectImage: () -> Unit
+private fun EditorTabBar(
+    activeTab: EditorTab,
+    enabled: Boolean,
+    onSelectTab: (EditorTab) -> Unit
 ) {
-    val dropShape = RoundedCornerShape(16.dp)
-    Column(
-        modifier = Modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(12.dp)
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(MaterialTheme.colorScheme.background)
+            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(14.dp))
+            .padding(4.dp),
+        horizontalArrangement = Arrangement.spacedBy(2.dp)
     ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .clip(dropShape)
-                .background(MaterialTheme.colorScheme.surface)
-                .border(1.dp, MaterialTheme.colorScheme.outline, dropShape)
-                .clickable(onClick = onSelectImage)
-                .padding(horizontal = 24.dp, vertical = 48.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(14.dp)
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(56.dp)
-                    .clip(RoundedCornerShape(14.dp))
-                    .background(MaterialTheme.colorScheme.primaryContainer),
-                contentAlignment = Alignment.Center
-            ) {
-                MinimalImageGlyph(
-                    color = MaterialTheme.colorScheme.primary,
-                    modifier = Modifier.size(28.dp)
-                )
-            }
+        EditorTab.entries.forEach { tab ->
+            val selected = tab == activeTab
+            val tint = if (selected) MaterialTheme.colorScheme.primary
+            else MaterialTheme.colorScheme.onSurfaceVariant
             Column(
+                modifier = Modifier
+                    .weight(1f)
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(
+                        if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f)
+                        else Color.Transparent
+                    )
+                    .clickable(enabled = enabled) { onSelectTab(tab) }
+                    .padding(vertical = 7.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
-                verticalArrangement = Arrangement.spacedBy(4.dp)
+                verticalArrangement = Arrangement.spacedBy(3.dp)
             ) {
+                val iconMod = Modifier.size(18.dp)
+                when (tab) {
+                    EditorTab.MODELS -> ModelsIcon(tint, iconMod)
+                    EditorTab.REFINE -> RefineIcon(tint, iconMod)
+                    EditorTab.CROP -> CropIcon(tint, iconMod)
+                    EditorTab.COMPARE -> CompareIcon(tint, iconMod)
+                    EditorTab.EXPORT -> ExportIcon(tint, iconMod)
+                }
                 Text(
-                    text = "Open a photo",
-                    style = MaterialTheme.typography.titleMedium,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = "Transparent canvas · Crop · PNG / JPG / WebP up to 4K",
-                    style = MaterialTheme.typography.bodySmall,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            }
-            Button(
-                onClick = onSelectImage,
-                shape = RoundedCornerShape(12.dp),
-                modifier = Modifier.height(46.dp)
-            ) {
-                Text(
-                    text = "Select image",
-                    style = MaterialTheme.typography.labelLarge
+                    text = tab.label,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = tint,
+                    maxLines = 1
                 )
             }
         }
+    }
+}
 
-        SectionCard(title = "Available engines") {
-            EngineCardsGrid(
-                selectedEngine = selectedEngine,
-                availableEngines = availableEngines,
-                enabled = true,
-                onSelect = onSelectEngine
+@Composable
+private fun ArtboardLoadingOverlay(state: MainUiState) {
+    var elapsedMs by remember(state.processingStartedMs) { mutableLongStateOf(0L) }
+    LaunchedEffect(state.processingStartedMs, state.isBusy, state.isDownloadingModel) {
+        while (state.isBusy || state.isDownloadingModel) {
+            elapsedMs = (SystemClock.elapsedRealtime() - state.processingStartedMs).coerceAtLeast(0L)
+            delay(100L)
+        }
+    }
+    val remainingMs = (state.estimatedTotalMs - elapsedMs).coerceAtLeast(0L)
+    val timerLabel = if (state.isDownloadingModel) {
+        state.downloadProgressPct?.let { "$it%" } ?: "Downloading..."
+    } else if (remainingMs > 0L) {
+        String.format(Locale.US, "%.1fs · ~%.1fs left", elapsedMs / 1000f, remainingMs / 1000f)
+    } else {
+        String.format(Locale.US, "%.1fs · finishing", elapsedMs / 1000f)
+    }
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(Color.Black.copy(alpha = 0.42f)),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .clip(RoundedCornerShape(16.dp))
+                .background(Color(0xE614171F))
+                .border(1.dp, Color.White.copy(alpha = 0.14f), RoundedCornerShape(16.dp))
+                .padding(horizontal = 22.dp, vertical = 18.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(10.dp)
+        ) {
+            CircularProgressIndicator(
+                color = MaterialTheme.colorScheme.primary,
+                strokeWidth = 3.dp,
+                modifier = Modifier.size(30.dp)
+            )
+            Text(
+                text = state.statusText ?: "Processing...",
+                style = MaterialTheme.typography.labelLarge,
+                color = Color.White,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            Text(
+                text = timerLabel,
+                style = MaterialTheme.typography.labelSmall,
+                color = Color.White.copy(alpha = 0.78f)
             )
         }
     }
 }
 
 @Composable
-fun SectionCard(
-    title: String,
-    content: @Composable () -> Unit
-) {
-    val shape = RoundedCornerShape(16.dp)
-    Column(
+private fun ProcessingBanner(state: MainUiState) {
+    var elapsedMs by remember(state.processingStartedMs) { mutableLongStateOf(0L) }
+    LaunchedEffect(state.processingStartedMs, state.isBusy) {
+        while (state.isBusy) {
+            elapsedMs = (SystemClock.elapsedRealtime() - state.processingStartedMs).coerceAtLeast(0L)
+            delay(100L)
+        }
+    }
+    Row(
         modifier = Modifier
             .fillMaxWidth()
-            .clip(shape)
-            .background(MaterialTheme.colorScheme.surface)
-            .border(1.dp, MaterialTheme.colorScheme.outline, shape)
-            .padding(14.dp),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+            .clip(RoundedCornerShape(12.dp))
+            .background(MaterialTheme.colorScheme.surfaceVariant)
+            .border(1.dp, MaterialTheme.colorScheme.outline, RoundedCornerShape(12.dp))
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
+        CircularProgressIndicator(
+            color = MaterialTheme.colorScheme.primary,
+            strokeWidth = 2.5.dp,
+            modifier = Modifier.size(18.dp)
+        )
         Text(
-            text = title,
-            style = MaterialTheme.typography.titleSmall,
+            text = state.statusText ?: "Processing...",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.onSurface,
+            modifier = Modifier.weight(1f)
+        )
+        Text(
+            text = String.format(Locale.US, "%.1fs", elapsedMs / 1000f),
+            style = MaterialTheme.typography.labelSmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant
         )
-        content()
     }
 }
 
 @Composable
-private fun EngineCardsGrid(
-    selectedEngine: EngineId,
-    availableEngines: Set<EngineId>,
-    enabled: Boolean,
-    onSelect: (EngineId) -> Unit
+private fun SavedSuccessBanner(
+    path: String,
+    onHome: () -> Unit,
+    onNewPhoto: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
-    val rows = EngineId.entries.chunked(2)
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        for (row in rows) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(14.dp))
+            .background(ReadyGreen.copy(alpha = 0.12f))
+            .border(1.dp, ReadyGreen.copy(alpha = 0.45f), RoundedCornerShape(14.dp))
+            .padding(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            CheckCircleIcon(color = ReadyGreen, modifier = Modifier.size(18.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "Saved successfully",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = MaterialTheme.colorScheme.onSurface
+                )
+                Text(
+                    text = path,
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+            TextButton(onClick = onDismiss) {
+                Text("OK", style = MaterialTheme.typography.labelMedium)
+            }
+        }
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            OutlinedButton(
+                onClick = onHome,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp)
             ) {
-                for (id in row) {
-                    val isAvailable = id in availableEngines
-                    val isSelected = id == selectedEngine && isAvailable
-                    val shape = RoundedCornerShape(12.dp)
-                    val bg = when {
-                        isSelected -> MaterialTheme.colorScheme.primaryContainer
-                        else -> MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
-                    }
-                    val borderColor = when {
-                        isSelected -> MaterialTheme.colorScheme.primary
-                        else -> MaterialTheme.colorScheme.outline
-                    }
-
-                    Column(
-                        modifier = Modifier
-                            .weight(1f)
-                            .clip(shape)
-                            .background(bg)
-                            .border(if (isSelected) 1.5.dp else 1.dp, borderColor, shape)
-                            .clickable(enabled = enabled && isAvailable) { onSelect(id) }
-                            .padding(horizontal = 12.dp, vertical = 11.dp),
-                        verticalArrangement = Arrangement.spacedBy(4.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Text(
-                                text = id.displayName,
-                                style = MaterialTheme.typography.labelLarge,
-                                color = if (isAvailable) {
-                                    MaterialTheme.colorScheme.onSurface
-                                } else {
-                                    MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-                                },
-                                maxLines = 1,
-                                overflow = TextOverflow.Ellipsis
-                            )
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(if (isAvailable) ReadyGreen else MissingAmber)
-                            )
-                        }
-                        Text(
-                            text = if (isAvailable) id.roleLabel() else "Model missing",
-                            style = MaterialTheme.typography.bodySmall,
-                            color = if (isSelected) {
-                                MaterialTheme.colorScheme.onPrimaryContainer
-                            } else {
-                                MaterialTheme.colorScheme.onSurfaceVariant
-                            },
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                }
+                Text("Home", style = MaterialTheme.typography.labelMedium)
+            }
+            Button(
+                onClick = onNewPhoto,
+                shape = RoundedCornerShape(10.dp),
+                modifier = Modifier
+                    .weight(1f)
+                    .height(38.dp)
+            ) {
+                Text("New photo", style = MaterialTheme.typography.labelMedium)
             }
         }
     }
 }
 
 @Composable
-private fun StatusBanner(
+private fun StatusStrip(
     text: String,
-    accent: Color,
-    bg: Color
+    isError: Boolean,
+    modifier: Modifier = Modifier
 ) {
-    val shape = RoundedCornerShape(10.dp)
-    Row(
-        modifier = Modifier
+    val bg = if (isError) MaterialTheme.colorScheme.error.copy(alpha = 0.14f)
+    else MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+    val borderColor = if (isError) MaterialTheme.colorScheme.error.copy(alpha = 0.45f)
+    else MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+    Box(
+        modifier = modifier
             .fillMaxWidth()
-            .clip(shape)
+            .clip(RoundedCornerShape(10.dp))
             .background(bg)
-            .border(1.dp, accent.copy(alpha = 0.35f), shape)
-            .padding(horizontal = 12.dp, vertical = 9.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
+            .border(1.dp, borderColor, RoundedCornerShape(10.dp))
+            .padding(horizontal = 12.dp, vertical = 8.dp)
     ) {
-        Box(
-            modifier = Modifier
-                .size(6.dp)
-                .clip(CircleShape)
-                .background(accent)
-        )
         Text(
             text = text,
             style = MaterialTheme.typography.bodySmall,
-            color = accent
-        )
-    }
-}
-
-@Composable
-private fun MinimalImageGlyph(
-    color: Color,
-    modifier: Modifier = Modifier
-) {
-    Canvas(modifier = modifier) {
-        val stroke = 2.dp.toPx()
-        drawRoundRect(
-            color = color,
-            topLeft = Offset(stroke, stroke),
-            size = Size(size.width - stroke * 2, size.height - stroke * 2),
-            cornerRadius = CornerRadius(4.dp.toPx()),
-            style = Stroke(width = stroke)
-        )
-        drawCircle(
-            color = color,
-            radius = size.minDimension * 0.09f,
-            center = Offset(size.width * 0.33f, size.height * 0.35f)
-        )
-        val mountain = Path().apply {
-            moveTo(size.width * 0.16f, size.height * 0.78f)
-            lineTo(size.width * 0.44f, size.height * 0.52f)
-            lineTo(size.width * 0.62f, size.height * 0.68f)
-            lineTo(size.width * 0.74f, size.height * 0.56f)
-            lineTo(size.width * 0.86f, size.height * 0.78f)
-        }
-        drawPath(
-            path = mountain,
-            color = color,
-            style = Stroke(width = stroke)
+            color = if (isError) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurface
         )
     }
 }

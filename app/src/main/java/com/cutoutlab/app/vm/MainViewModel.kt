@@ -4,6 +4,7 @@ import android.app.Application
 import android.content.Intent
 import android.graphics.Bitmap
 import android.net.Uri
+import android.os.SystemClock
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
 import com.cutoutlab.app.io.ExportFormat
@@ -35,6 +36,15 @@ data class CompareResult(
     val error: String?
 )
 
+private data class EditorSnapshot(
+    val sourceBitmap: Bitmap,
+    val lastMask: MaskResult?,
+    val lastEngineId: EngineId?,
+    val featherPx: Int,
+    val expandPx: Int,
+    val smoothnessPct: Int
+)
+
 data class MainUiState(
     val sourceBitmap: Bitmap? = null,
     val resultBitmap: Bitmap? = null,
@@ -43,15 +53,22 @@ data class MainUiState(
     val selectedEngine: EngineId = EngineId.ML_KIT,
     val availableEngines: Set<EngineId> = setOf(EngineId.ML_KIT),
     val featherPx: Int = 0,
+    val expandPx: Int = 0,
+    val smoothnessPct: Int = 0,
     val isCropping: Boolean = false,
     val exportFormat: ExportFormat = ExportFormat.PNG,
     val exportResolution: ExportResolution = ExportResolution.ORIGINAL,
     val isBusy: Boolean = false,
     val statusText: String? = null,
+    val processingStartedMs: Long = 0L,
+    val estimatedTotalMs: Long = 2500L,
     val isDownloadingModel: Boolean = false,
     val downloadProgressPct: Int? = null,
     val errorMessage: String? = null,
     val infoMessage: String? = null,
+    val lastSavedPath: String? = null,
+    val canUndo: Boolean = false,
+    val canRedo: Boolean = false,
     val compareResults: List<CompareResult> = emptyList(),
     val showCompareGrid: Boolean = false,
     val fullscreenCompareItem: CompareResult? = null
@@ -71,7 +88,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isDownloadingModel = downloading,
                     downloadProgressPct = pct,
                     statusText = if (downloading) {
-                        if (pct != null && pct > 0) "Downloading model ($pct%)" else "Downloading model"
+                        if (pct != null && pct > 0) "Downloading ML Kit ($pct%)" else "Downloading ML Kit model"
                     } else {
                         it.statusText
                     }
@@ -85,9 +102,132 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private var activeEngineId: EngineId? = null
     private var activeJob: Job? = null
+    private val undoStack = ArrayDeque<EditorSnapshot>()
+    private val redoStack = ArrayDeque<EditorSnapshot>()
 
     init {
         refreshAvailability()
+    }
+
+    private fun estimateMsFor(id: EngineId): Long = when (id) {
+        EngineId.ML_KIT -> 1800L
+        EngineId.U2NETP -> 1200L
+        EngineId.MODNET -> 2200L
+        EngineId.EDGESAM -> 5500L
+    }
+
+    private fun captureCurrentSnapshot(): EditorSnapshot? {
+        val s = _uiState.value
+        val src = s.sourceBitmap ?: return null
+        return EditorSnapshot(
+            sourceBitmap = src,
+            lastMask = s.lastMask,
+            lastEngineId = s.lastEngineId,
+            featherPx = s.featherPx,
+            expandPx = s.expandPx,
+            smoothnessPct = s.smoothnessPct
+        )
+    }
+
+    private fun pushUndo() {
+        val snap = captureCurrentSnapshot() ?: return
+        undoStack.addLast(snap)
+        while (undoStack.size > 12) {
+            undoStack.removeFirst()
+        }
+        redoStack.clear()
+        updateHistoryFlags()
+    }
+
+    private fun updateHistoryFlags() {
+        _uiState.update {
+            it.copy(
+                canUndo = undoStack.isNotEmpty(),
+                canRedo = redoStack.isNotEmpty()
+            )
+        }
+    }
+
+    fun undo() {
+        if (_uiState.value.isBusy || undoStack.isEmpty()) return
+        captureCurrentSnapshot()?.let { redoStack.addLast(it) }
+        val prev = undoStack.removeLast()
+        restoreSnapshot(prev)
+    }
+
+    fun redo() {
+        if (_uiState.value.isBusy || redoStack.isEmpty()) return
+        captureCurrentSnapshot()?.let { undoStack.addLast(it) }
+        val next = redoStack.removeLast()
+        restoreSnapshot(next)
+    }
+
+    private fun restoreSnapshot(snap: EditorSnapshot) {
+        viewModelScope.launch {
+            val cutout = snap.lastMask?.let { m ->
+                withContext(Dispatchers.Default) {
+                    MaskOps.applyAlphaMask(
+                        snap.sourceBitmap,
+                        m.alphaMask,
+                        featherPx = snap.featherPx,
+                        expandPx = snap.expandPx,
+                        smoothnessPct = snap.smoothnessPct
+                    )
+                }
+            }
+            _uiState.update {
+                it.copy(
+                    sourceBitmap = snap.sourceBitmap,
+                    lastMask = snap.lastMask,
+                    lastEngineId = snap.lastEngineId,
+                    resultBitmap = cutout,
+                    featherPx = snap.featherPx,
+                    expandPx = snap.expandPx,
+                    smoothnessPct = snap.smoothnessPct,
+                    isCropping = false,
+                    errorMessage = null,
+                    infoMessage = null,
+                    lastSavedPath = null,
+                    canUndo = undoStack.isNotEmpty(),
+                    canRedo = redoStack.isNotEmpty()
+                )
+            }
+        }
+    }
+
+    fun goHome() {
+        activeJob?.cancel()
+        closeAllEngines()
+        undoStack.clear()
+        redoStack.clear()
+        _uiState.update {
+            it.copy(
+                sourceBitmap = null,
+                resultBitmap = null,
+                lastMask = null,
+                lastEngineId = null,
+                featherPx = 0,
+                expandPx = 0,
+                smoothnessPct = 0,
+                isCropping = false,
+                isBusy = false,
+                isDownloadingModel = false,
+                downloadProgressPct = null,
+                statusText = null,
+                errorMessage = null,
+                infoMessage = null,
+                lastSavedPath = null,
+                canUndo = false,
+                canRedo = false,
+                compareResults = emptyList(),
+                showCompareGrid = false,
+                fullscreenCompareItem = null
+            )
+        }
+    }
+
+    fun dismissSavedBanner() {
+        _uiState.update { it.copy(lastSavedPath = null) }
     }
 
     private fun refreshAvailability() {
@@ -114,17 +254,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun selectImage(uri: Uri) {
         activeJob?.cancel()
+        undoStack.clear()
+        redoStack.clear()
         activeJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isBusy = true,
                     isCropping = false,
-                    statusText = "Loading image",
+                    statusText = "Opening image",
+                    processingStartedMs = SystemClock.elapsedRealtime(),
+                    estimatedTotalMs = 600L,
                     errorMessage = null,
                     infoMessage = null,
+                    lastSavedPath = null,
                     resultBitmap = null,
                     lastMask = null,
                     lastEngineId = null,
+                    featherPx = 0,
+                    expandPx = 0,
+                    smoothnessPct = 0,
+                    canUndo = false,
+                    canRedo = false,
                     compareResults = emptyList(),
                     showCompareGrid = false,
                     fullscreenCompareItem = null
@@ -167,7 +317,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 showCompareGrid = false,
                 fullscreenCompareItem = null,
                 errorMessage = null,
-                infoMessage = null
+                infoMessage = null,
+                lastSavedPath = null
             )
         }
     }
@@ -191,6 +342,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        pushUndo()
         activeJob?.cancel()
         activeJob = viewModelScope.launch {
             try {
@@ -213,7 +365,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         null
                     }
                     val cResult = if (cMask != null) {
-                        MaskOps.applyAlphaMask(cSrc, cMask.alphaMask, state.featherPx)
+                        MaskOps.applyAlphaMask(
+                            cSrc,
+                            cMask.alphaMask,
+                            featherPx = state.featherPx,
+                            expandPx = state.expandPx,
+                            smoothnessPct = state.smoothnessPct
+                        )
                     } else {
                         null
                     }
@@ -248,11 +406,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun selectExportFormat(format: ExportFormat) {
-        _uiState.update { it.copy(exportFormat = format, infoMessage = null) }
+        _uiState.update { it.copy(exportFormat = format, infoMessage = null, lastSavedPath = null) }
     }
 
     fun selectExportResolution(resolution: ExportResolution) {
-        _uiState.update { it.copy(exportResolution = resolution, infoMessage = null) }
+        _uiState.update { it.copy(exportResolution = resolution, infoMessage = null, lastSavedPath = null) }
     }
 
     fun selectEngine(id: EngineId) {
@@ -266,7 +424,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             it.copy(
                 selectedEngine = id,
                 errorMessage = null,
-                infoMessage = null
+                infoMessage = null,
+                lastSavedPath = null
             )
         }
     }
@@ -279,15 +438,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        pushUndo()
         activeJob?.cancel()
         activeJob = viewModelScope.launch {
             _uiState.update {
                 it.copy(
                     isBusy = true,
                     isCropping = false,
-                    statusText = "Running ${targetId.displayName}",
+                    statusText = "Removing background · ${targetId.displayName}",
+                    processingStartedMs = SystemClock.elapsedRealtime(),
+                    estimatedTotalMs = estimateMsFor(targetId),
                     errorMessage = null,
                     infoMessage = null,
+                    lastSavedPath = null,
                     showCompareGrid = false,
                     fullscreenCompareItem = null
                 )
@@ -299,9 +462,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val engine = engines.getValue(targetId)
                 activeEngineId = targetId
                 val mask = engine.segment(src)
-                val feather = _uiState.value.featherPx
+                val s = _uiState.value
                 val cutout = withContext(Dispatchers.Default) {
-                    MaskOps.applyAlphaMask(src, mask.alphaMask, feather)
+                    MaskOps.applyAlphaMask(
+                        src,
+                        mask.alphaMask,
+                        featherPx = s.featherPx,
+                        expandPx = s.expandPx,
+                        smoothnessPct = s.smoothnessPct
+                    )
                 }
                 _uiState.update {
                     it.copy(
@@ -340,20 +509,50 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun setFeatherPx(radiusPx: Int) {
-        val clamped = radiusPx.coerceIn(0, 4)
+        val clamped = radiusPx.coerceIn(0, 10)
         if (clamped == _uiState.value.featherPx) return
-        _uiState.update { it.copy(featherPx = clamped) }
+        _uiState.update { it.copy(featherPx = clamped, lastSavedPath = null) }
+        reapplyRefinement()
+    }
 
-        val src = _uiState.value.sourceBitmap ?: return
-        val mask = _uiState.value.lastMask ?: return
-        viewModelScope.launch {
+    fun setExpandPx(expandPx: Int) {
+        val clamped = expandPx.coerceIn(-10, 10)
+        if (clamped == _uiState.value.expandPx) return
+        _uiState.update { it.copy(expandPx = clamped, lastSavedPath = null) }
+        reapplyRefinement()
+    }
+
+    fun setSmoothnessPct(pct: Int) {
+        val clamped = pct.coerceIn(0, 100)
+        if (clamped == _uiState.value.smoothnessPct) return
+        _uiState.update { it.copy(smoothnessPct = clamped, lastSavedPath = null) }
+        reapplyRefinement()
+    }
+
+    fun resetRefinement() {
+        _uiState.update { it.copy(featherPx = 0, expandPx = 0, smoothnessPct = 0, lastSavedPath = null) }
+        reapplyRefinement()
+    }
+
+    private fun reapplyRefinement() {
+        val s = _uiState.value
+        val src = s.sourceBitmap ?: return
+        val mask = s.lastMask ?: return
+        activeJob?.cancel()
+        activeJob = viewModelScope.launch {
             try {
                 val recomposited = withContext(Dispatchers.Default) {
-                    MaskOps.applyAlphaMask(src, mask.alphaMask, clamped)
+                    MaskOps.applyAlphaMask(
+                        src = src,
+                        alphaMask = mask.alphaMask,
+                        featherPx = s.featherPx,
+                        expandPx = s.expandPx,
+                        smoothnessPct = s.smoothnessPct
+                    )
                 }
                 _uiState.update { it.copy(resultBitmap = recomposited) }
             } catch (_: OutOfMemoryError) {
-                _uiState.update { it.copy(errorMessage = "Out of memory while feathering mask.") }
+                _uiState.update { it.copy(errorMessage = "Out of memory while refining mask.") }
             }
         }
     }
@@ -366,6 +565,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
+        val totalEstMs = availableList.sumOf { estimateMsFor(it) }
         activeJob?.cancel()
         activeJob = viewModelScope.launch {
             closeAllEngines()
@@ -378,13 +578,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     compareResults = emptyList(),
                     errorMessage = null,
                     infoMessage = null,
-                    statusText = "Comparing models"
+                    lastSavedPath = null,
+                    processingStartedMs = SystemClock.elapsedRealtime(),
+                    estimatedTotalMs = totalEstMs,
+                    statusText = "Comparing ${availableList.size} models"
                 )
             }
             val collected = mutableListOf<CompareResult>()
-            val feather = _uiState.value.featherPx
+            val s = _uiState.value
 
-            for (id in EngineId.entries) {
+            for ((idx, id) in EngineId.entries.withIndex()) {
                 if (id !in _uiState.value.availableEngines) {
                     collected.add(
                         CompareResult(
@@ -398,13 +601,19 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     _uiState.update { it.copy(compareResults = collected.toList()) }
                     continue
                 }
-                _uiState.update { it.copy(statusText = "Comparing: ${id.displayName}") }
+                _uiState.update { it.copy(statusText = "Comparing ${idx + 1}/4 · ${id.displayName}") }
                 val engine = engines.getValue(id)
                 try {
                     activeEngineId = id
                     val mask = engine.segment(src)
                     val cutout = withContext(Dispatchers.Default) {
-                        MaskOps.applyAlphaMask(src, mask.alphaMask, feather)
+                        MaskOps.applyAlphaMask(
+                            src = src,
+                            alphaMask = mask.alphaMask,
+                            featherPx = s.featherPx,
+                            expandPx = s.expandPx,
+                            smoothnessPct = s.smoothnessPct
+                        )
                     }
                     collected.add(
                         CompareResult(
@@ -474,9 +683,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun saveExport(overrideBitmap: Bitmap? = null) {
         val state = _uiState.value
-        val target = overrideBitmap ?: state.resultBitmap ?: return
+        val target = overrideBitmap ?: state.resultBitmap ?: state.sourceBitmap ?: return
         viewModelScope.launch {
-            _uiState.update { it.copy(errorMessage = null, infoMessage = null) }
+            _uiState.update {
+                it.copy(
+                    isBusy = true,
+                    statusText = "Saving ${state.exportFormat.label}",
+                    processingStartedMs = SystemClock.elapsedRealtime(),
+                    estimatedTotalMs = 900L,
+                    errorMessage = null,
+                    infoMessage = null
+                )
+            }
             try {
                 val path = Exporter.saveToMediaStore(
                     context = appContext,
@@ -484,18 +702,37 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     format = state.exportFormat,
                     resolution = state.exportResolution
                 )
-                _uiState.update { it.copy(infoMessage = "Saved $path") }
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        statusText = null,
+                        lastSavedPath = path,
+                        infoMessage = "Saved to $path"
+                    )
+                }
             } catch (_: OutOfMemoryError) {
-                _uiState.update { it.copy(errorMessage = "Out of memory at ${state.exportResolution.label} export.") }
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        statusText = null,
+                        errorMessage = "Out of memory at ${state.exportResolution.label} export."
+                    )
+                }
             } catch (e: Exception) {
-                _uiState.update { it.copy(errorMessage = e.message ?: "Save failed.") }
+                _uiState.update {
+                    it.copy(
+                        isBusy = false,
+                        statusText = null,
+                        errorMessage = e.message ?: "Save failed."
+                    )
+                }
             }
         }
     }
 
     fun shareExport(overrideBitmap: Bitmap? = null, onIntentReady: (Intent) -> Unit) {
         val state = _uiState.value
-        val target = overrideBitmap ?: state.resultBitmap ?: return
+        val target = overrideBitmap ?: state.resultBitmap ?: state.sourceBitmap ?: return
         viewModelScope.launch {
             _uiState.update { it.copy(errorMessage = null, infoMessage = null) }
             try {

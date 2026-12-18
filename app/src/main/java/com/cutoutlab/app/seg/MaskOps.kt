@@ -67,9 +67,8 @@ object MaskOps {
     }
 
     /**
-     * Bilinearly upscales (or resizes) a [0..1] float mask of size [srcW]x[srcH]
-     * to a 0..255 ByteArray alpha mask of size [dstW]x[dstH].
-     * Optionally crops to the top-left [validW]x[validH] region before scaling (for padded SAM masks).
+     * Bilinearly resizes a [0..1] float mask of size [srcW]x[srcH] to a 0..255 ByteArray
+     * alpha mask of size [dstW]x[dstH], optionally cropping to the top-left [validW]x[validH].
      */
     fun resizeFloatMaskToBytes(
         src: FloatArray,
@@ -129,23 +128,21 @@ object MaskOps {
     }
 
     /**
-     * Separable box-blur feathering for an 8-bit alpha mask with radius [radiusPx] (0..4 px).
+     * Separable box-blur feathering for an 8-bit alpha mask with radius [radiusPx] (0..10 px).
      */
     fun featherAlphaMask(alpha: ByteArray, width: Int, height: Int, radiusPx: Int): ByteArray {
-        val r = radiusPx.coerceIn(0, 4)
+        val r = radiusPx.coerceIn(0, 10)
         if (r == 0 || width <= 0 || height <= 0) return alpha
 
         val temp = ByteArray(width * height)
         val out = ByteArray(width * height)
         val window = 2 * r + 1
 
-        // Horizontal pass
         for (y in 0 until height) {
             val rowOffset = y * width
             var sum = 0
             for (i in -r..r) {
-                val x = i.coerceIn(0, width - 1)
-                sum += alpha[rowOffset + x].toInt() and 0xFF
+                sum += alpha[rowOffset + i.coerceIn(0, width - 1)].toInt() and 0xFF
             }
             for (x in 0 until width) {
                 temp[rowOffset + x] = (sum / window).coerceIn(0, 255).toByte()
@@ -156,12 +153,10 @@ object MaskOps {
             }
         }
 
-        // Vertical pass
         for (x in 0 until width) {
             var sum = 0
             for (i in -r..r) {
-                val y = i.coerceIn(0, height - 1)
-                sum += temp[y * width + x].toInt() and 0xFF
+                sum += temp[i.coerceIn(0, height - 1) * width + x].toInt() and 0xFF
             }
             for (y in 0 until height) {
                 out[y * width + x] = (sum / window).coerceIn(0, 255).toByte()
@@ -175,19 +170,106 @@ object MaskOps {
     }
 
     /**
-     * Applies an 8-bit alpha mask (0..255) onto [src] returning a new transparent ARGB_8888 Bitmap.
-     * Uses un-premultiplied channel extraction to avoid dark fringes/halos when Android stores
-     * bitmaps with premultiplied alpha.
+     * Separable morphological expand (dilation, [expandPx] > 0) or contract (erosion, [expandPx] < 0).
+     */
+    fun expandAlphaMask(alpha: ByteArray, width: Int, height: Int, expandPx: Int): ByteArray {
+        val clamped = expandPx.coerceIn(-10, 10)
+        if (clamped == 0 || width <= 0 || height <= 0) return alpha
+
+        val dilate = clamped > 0
+        val r = if (dilate) clamped else -clamped
+        val temp = ByteArray(width * height)
+        val out = ByteArray(width * height)
+
+        for (y in 0 until height) {
+            val rowOffset = y * width
+            for (x in 0 until width) {
+                var acc = if (dilate) 0 else 255
+                val xStart = (x - r).coerceAtLeast(0)
+                val xEnd = (x + r).coerceAtMost(width - 1)
+                for (ix in xStart..xEnd) {
+                    val v = alpha[rowOffset + ix].toInt() and 0xFF
+                    if (dilate) {
+                        if (v > acc) acc = v
+                    } else {
+                        if (v < acc) acc = v
+                    }
+                }
+                temp[rowOffset + x] = acc.toByte()
+            }
+        }
+
+        for (x in 0 until width) {
+            for (y in 0 until height) {
+                var acc = if (dilate) 0 else 255
+                val yStart = (y - r).coerceAtLeast(0)
+                val yEnd = (y + r).coerceAtMost(height - 1)
+                for (iy in yStart..yEnd) {
+                    val v = temp[iy * width + x].toInt() and 0xFF
+                    if (dilate) {
+                        if (v > acc) acc = v
+                    } else {
+                        if (v < acc) acc = v
+                    }
+                }
+                out[y * width + x] = acc.toByte()
+            }
+        }
+        return out
+    }
+
+    /**
+     * Smooths edge transitions using an anti-aliased S-curve + light blur proportional to [smoothnessPct] (0..100).
+     */
+    fun smoothAlphaMask(alpha: ByteArray, width: Int, height: Int, smoothnessPct: Int): ByteArray {
+        val pct = smoothnessPct.coerceIn(0, 100)
+        if (pct == 0 || width <= 0 || height <= 0) return alpha
+
+        val blurRadius = (pct / 34).coerceIn(0, 3)
+        val base = if (blurRadius > 0) featherAlphaMask(alpha, width, height, blurRadius) else alpha
+        val lut = ByteArray(256)
+        // Narrowing smoothstep window slightly tightens jagged halos while keeping edges silky.
+        val halfWidth = (0.5f - (pct / 100f) * 0.28f).coerceIn(0.18f, 0.5f)
+        val low = 0.5f - halfWidth
+        val high = 0.5f + halfWidth
+        val invSpan = 1f / (high - low).coerceAtLeast(0.01f)
+        for (i in 0..255) {
+            val t = ((i / 255f - low) * invSpan).coerceIn(0f, 1f)
+            val s = t * t * (3f - 2f * t)
+            lut[i] = (s * 255f + 0.5f).toInt().coerceIn(0, 255).toByte()
+        }
+
+        val out = ByteArray(base.size)
+        for (i in base.indices) {
+            out[i] = lut[base[i].toInt() and 0xFF]
+        }
+        return out
+    }
+
+    /**
+     * Applies expand, smoothness, and feather refinement onto [alphaMask], then composites onto [src].
      */
     fun applyAlphaMask(
         src: Bitmap,
         alphaMask: ByteArray,
-        featherPx: Int = 0
+        featherPx: Int = 0,
+        expandPx: Int = 0,
+        smoothnessPct: Int = 0
     ): Bitmap {
         val width = src.width
         val height = src.height
         val count = width * height
-        val mask = if (featherPx > 0) featherAlphaMask(alphaMask, width, height, featherPx) else alphaMask
+
+        var mask = alphaMask
+        if (expandPx != 0) {
+            mask = expandAlphaMask(mask, width, height, expandPx)
+        }
+        if (smoothnessPct > 0) {
+            mask = smoothAlphaMask(mask, width, height, smoothnessPct)
+        }
+        if (featherPx > 0) {
+            mask = featherAlphaMask(mask, width, height, featherPx)
+        }
 
         val srcPixels = IntArray(count)
         src.getPixels(srcPixels, 0, width, 0, 0, width, height)
