@@ -1,0 +1,343 @@
+package com.cutoutlab.app.seg
+
+import ai.onnxruntime.OnnxTensor
+import ai.onnxruntime.OrtEnvironment
+import ai.onnxruntime.OrtSession
+import android.content.Context
+import android.graphics.Bitmap
+import android.os.SystemClock
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
+import java.nio.FloatBuffer
+import kotlin.math.hypot
+
+class EdgeSamEngine(private val context: Context) : SegEngine {
+
+    override val name: String = EngineId.EDGESAM.displayName
+
+    private var encoderSession: OrtSession? = null
+    private var decoderSession: OrtSession? = null
+    private var lastLoadMs: Long = 0L
+
+    override suspend fun isAvailable(): Boolean = withContext(Dispatchers.IO) {
+        val files = OnnxSessionFactory.listOnnxFilesInAssetDir(context, ASSET_DIR)
+        findEncoderAndDecoder(files) != null
+    }
+
+    private fun findEncoderAndDecoder(files: List<String>): Pair<String, String>? {
+        val encoder = files.firstOrNull { it.contains("encoder", ignoreCase = true) }
+        val decoder = files.firstOrNull { it.contains("decoder", ignoreCase = true) }
+        if (encoder != null && decoder != null) {
+            return encoder to decoder
+        }
+        return null
+    }
+
+    override suspend fun load() {
+        if (encoderSession != null && decoderSession != null) return
+        val start = SystemClock.elapsedRealtime()
+        withContext(Dispatchers.Default) {
+            val files = OnnxSessionFactory.listOnnxFilesInAssetDir(context, ASSET_DIR)
+            val pair = findEncoderAndDecoder(files)
+                ?: error("EdgeSAM encoder/decoder .onnx files missing in assets/$ASSET_DIR/")
+            val cacheDir = OnnxSessionFactory.copyAssetDirToCache(context, ASSET_DIR)
+            val env = OrtEnvironment.getEnvironment()
+            val enc = OnnxSessionFactory.createSession(env, File(cacheDir, pair.first))
+            val dec = try {
+                OnnxSessionFactory.createSession(env, File(cacheDir, pair.second))
+            } catch (e: Throwable) {
+                enc.close()
+                throw e
+            }
+            encoderSession = enc
+            decoderSession = dec
+        }
+        lastLoadMs = SystemClock.elapsedRealtime() - start
+    }
+
+    override suspend fun segment(src: Bitmap): MaskResult = withContext(Dispatchers.Default) {
+        val hadSession = encoderSession != null && decoderSession != null
+        if (!hadSession) {
+            load()
+        }
+        val loadMs = if (!hadSession) lastLoadMs else 0L
+        val enc = encoderSession ?: error("EdgeSAM encoder is not loaded.")
+        val dec = decoderSession ?: error("EdgeSAM decoder is not loaded.")
+        val env = OrtEnvironment.getEnvironment()
+
+        val start = SystemClock.elapsedRealtime()
+        val encInputName = enc.inputNames.firstOrNull()
+            ?: error("EdgeSAM encoder has no input tensor.")
+        val encOutputName = enc.outputNames.firstOrNull()
+            ?: error("EdgeSAM encoder has no output tensor.")
+
+        val (encH, encW) = OnnxSessionFactory.extractSpatialSize(
+            enc.inputInfo[encInputName],
+            defaultHeight = DEFAULT_ENCODER_SIZE,
+            defaultWidth = DEFAULT_ENCODER_SIZE
+        )
+        val targetSize = minOf(encH, encW)
+        val letterbox = ImageOps.letterboxTopLeft(src, targetSize)
+        val encInputBuffer = ImageOps.bitmapToChwFloatBuffer(
+            bitmap = letterbox.bitmap,
+            mean = ImageOps.IMAGENET_MEAN,
+            std = ImageOps.IMAGENET_STD
+        )
+        letterbox.bitmap.recycle()
+
+        // 1. Run encoder once
+        val (embeddingData, embeddingShape) = OnnxTensor.createTensor(
+            env,
+            encInputBuffer,
+            longArrayOf(1L, 3L, targetSize.toLong(), targetSize.toLong())
+        ).use { imgTensor ->
+            enc.run(mapOf(encInputName to imgTensor)).use { outputs ->
+                val embOpt = outputs.get(encOutputName)
+                val embTensor = ((if (embOpt.isPresent) embOpt.get() else outputs.get(0)) as? OnnxTensor)
+                    ?: error("EdgeSAM encoder output is not a float tensor.")
+                OnnxSessionFactory.extractFloatArray(embTensor) to
+                    OnnxSessionFactory.extractShape(embTensor)
+            }
+        }
+
+        // 2. Run decoder on center point plus 3x3 positive grid
+        val candidates = buildCandidatePoints()
+        var bestScore = Float.NEGATIVE_INFINITY
+        var bestMask: FloatArray? = null
+        var bestMaskW = 0
+        var bestMaskH = 0
+
+        val decInputs = dec.inputNames
+        val embInputName = decInputs.firstOrNull { it.contains("embed", ignoreCase = true) }
+            ?: decInputs.firstOrNull()
+            ?: error("EdgeSAM decoder has no inputs.")
+        val coordsInputName = decInputs.firstOrNull { it.contains("coord", ignoreCase = true) }
+        val labelsInputName = decInputs.firstOrNull { it.contains("label", ignoreCase = true) }
+        val maskInputName = decInputs.firstOrNull { it.equals("mask_input", ignoreCase = true) }
+        val hasMaskInputName = decInputs.firstOrNull { it.contains("has_mask", ignoreCase = true) }
+        val origSizeInputName = decInputs.firstOrNull { it.contains("orig_im", ignoreCase = true) }
+
+        val decOutputs = dec.outputNames
+        val masksOutName = decOutputs.firstOrNull { it.contains("mask", ignoreCase = true) }
+            ?: decOutputs.firstOrNull()
+            ?: error("EdgeSAM decoder has no outputs.")
+        val scoresOutName = decOutputs.firstOrNull {
+            it.contains("score", ignoreCase = true) || it.contains("iou", ignoreCase = true)
+        }
+
+        OnnxTensor.createTensor(
+            env,
+            FloatBuffer.wrap(embeddingData),
+            embeddingShape
+        ).use { embTensor ->
+            val zeroMaskTensor = if (maskInputName != null) {
+                OnnxTensor.createTensor(
+                    env,
+                    FloatBuffer.wrap(FloatArray(1 * 1 * 256 * 256)),
+                    longArrayOf(1L, 1L, 256L, 256L)
+                )
+            } else {
+                null
+            }
+            val hasMaskTensor = if (hasMaskInputName != null) {
+                OnnxTensor.createTensor(
+                    env,
+                    FloatBuffer.wrap(floatArrayOf(0f)),
+                    longArrayOf(1L)
+                )
+            } else {
+                null
+            }
+            val origSizeTensor = if (origSizeInputName != null) {
+                OnnxTensor.createTensor(
+                    env,
+                    FloatBuffer.wrap(floatArrayOf(targetSize.toFloat(), targetSize.toFloat())),
+                    longArrayOf(2L)
+                )
+            } else {
+                null
+            }
+
+            try {
+                for ((nx, ny) in candidates) {
+                    val px = nx * letterbox.contentWidth.toFloat()
+                    val py = ny * letterbox.contentHeight.toFloat()
+
+                    val coordsBuf = FloatBuffer.wrap(floatArrayOf(px, py))
+                    val labelsBuf = FloatBuffer.wrap(floatArrayOf(1f))
+
+                    val coordsTensor = if (coordsInputName != null) {
+                        OnnxTensor.createTensor(env, coordsBuf, longArrayOf(1L, 1L, 2L))
+                    } else {
+                        null
+                    }
+                    val labelsTensor = if (labelsInputName != null) {
+                        OnnxTensor.createTensor(env, labelsBuf, longArrayOf(1L, 1L))
+                    } else {
+                        null
+                    }
+
+                    try {
+                        val feed = LinkedHashMap<String, OnnxTensor>()
+                        feed[embInputName] = embTensor
+                        if (coordsInputName != null && coordsTensor != null) {
+                            feed[coordsInputName] = coordsTensor
+                        }
+                        if (labelsInputName != null && labelsTensor != null) {
+                            feed[labelsInputName] = labelsTensor
+                        }
+                        if (maskInputName != null && zeroMaskTensor != null) {
+                            feed[maskInputName] = zeroMaskTensor
+                        }
+                        if (hasMaskInputName != null && hasMaskTensor != null) {
+                            feed[hasMaskInputName] = hasMaskTensor
+                        }
+                        if (origSizeInputName != null && origSizeTensor != null) {
+                            feed[origSizeInputName] = origSizeTensor
+                        }
+
+                        dec.run(feed).use { results ->
+                            val maskTensor = results.get(masksOutName).orElse(null) as? OnnxTensor
+                                ?: return@use
+                            val maskShape = OnnxSessionFactory.extractShape(maskTensor)
+                            val maskH = if (maskShape.size >= 2) maskShape[maskShape.size - 2].toInt() else 256
+                            val maskW = if (maskShape.size >= 1) maskShape[maskShape.size - 1].toInt() else 256
+                            val numMasks = if (maskShape.size >= 3) maskShape[maskShape.size - 3].toInt().coerceAtLeast(1) else 1
+                            val allMaskData = OnnxSessionFactory.extractFloatArray(maskTensor)
+                            val scores = if (scoresOutName != null) {
+                                (results.get(scoresOutName).orElse(null) as? OnnxTensor)
+                                    ?.let { OnnxSessionFactory.extractFloatArray(it) }
+                            } else {
+                                null
+                            }
+
+                            val planeSize = maskW * maskH
+                            val validW = ((letterbox.contentWidth.toFloat() / targetSize) * maskW)
+                                .toInt().coerceIn(1, maskW)
+                            val validH = ((letterbox.contentHeight.toFloat() / targetSize) * maskH)
+                                .toInt().coerceIn(1, maskH)
+
+                            for (m in 0 until numMasks) {
+                                val offset = m * planeSize
+                                if (offset + planeSize > allMaskData.size) break
+                                val plane = allMaskData.copyOfRange(offset, offset + planeSize)
+                                val probPlane = MaskOps.toUnitProbability(plane)
+                                val iouScore = scores?.getOrNull(m)?.coerceIn(0f, 1f) ?: 0.5f
+                                val combined = scoreCandidate(probPlane, maskW, maskH, validW, validH, iouScore)
+                                if (combined > bestScore) {
+                                    bestScore = combined
+                                    bestMask = probPlane
+                                    bestMaskW = maskW
+                                    bestMaskH = maskH
+                                }
+                            }
+                        }
+                    } finally {
+                        coordsTensor?.close()
+                        labelsTensor?.close()
+                    }
+                }
+            } finally {
+                zeroMaskTensor?.close()
+                hasMaskTensor?.close()
+                origSizeTensor?.close()
+            }
+        }
+
+        val chosen = bestMask ?: error("EdgeSAM produced no valid segmentation mask.")
+        val validOutW = ((letterbox.contentWidth.toFloat() / targetSize) * bestMaskW)
+            .toInt().coerceIn(1, bestMaskW)
+        val validOutH = ((letterbox.contentHeight.toFloat() / targetSize) * bestMaskH)
+            .toInt().coerceIn(1, bestMaskH)
+
+        val alphaBytes = MaskOps.resizeFloatMaskToBytes(
+            src = chosen,
+            srcW = bestMaskW,
+            srcH = bestMaskH,
+            dstW = src.width,
+            dstH = src.height,
+            validW = validOutW,
+            validH = validOutH
+        )
+        val inferMs = SystemClock.elapsedRealtime() - start
+
+        MaskResult(
+            alphaMask = alphaBytes,
+            width = src.width,
+            height = src.height,
+            inferenceMs = inferMs,
+            loadMs = loadMs
+        )
+    }
+
+    private fun buildCandidatePoints(): List<Pair<Float, Float>> {
+        val pts = mutableListOf(0.5f to 0.5f)
+        val coords = floatArrayOf(0.25f, 0.5f, 0.75f)
+        for (y in coords) {
+            for (x in coords) {
+                pts.add(x to y)
+            }
+        }
+        return pts
+    }
+
+    /**
+     * Ranks candidate mask by `iouScore * centrality * saneAreaFactor` (target area: 5%..95%).
+     */
+    private fun scoreCandidate(
+        prob: FloatArray,
+        maskW: Int,
+        maskH: Int,
+        validW: Int,
+        validH: Int,
+        iouScore: Float
+    ): Float {
+        var fgCount = 0
+        var sumX = 0.0
+        var sumY = 0.0
+        val total = validW * validH
+        if (total <= 0) return 0f
+
+        for (y in 0 until validH) {
+            val row = y * maskW
+            for (x in 0 until validW) {
+                if (prob[row + x] >= 0.5f) {
+                    fgCount++
+                    sumX += x
+                    sumY += y
+                }
+            }
+        }
+        val areaRatio = fgCount.toFloat() / total.toFloat()
+        if (fgCount == 0 || areaRatio < 0.01f || areaRatio > 0.98f) {
+            return 0f
+        }
+        val areaFactor = if (areaRatio in 0.05f..0.95f) 1.0f else 0.15f
+        val cx = (sumX / fgCount) / validW.toDouble()
+        val cy = (sumY / fgCount) / validH.toDouble()
+        val dist = hypot(cx - 0.5, cy - 0.5).toFloat()
+        val centrality = (1f - (dist / 0.7071f)).coerceIn(0.05f, 1f)
+        return iouScore * centrality * areaFactor
+    }
+
+    override fun close() {
+        try {
+            encoderSession?.close()
+        } catch (_: Exception) {
+        } finally {
+            encoderSession = null
+        }
+        try {
+            decoderSession?.close()
+        } catch (_: Exception) {
+        } finally {
+            decoderSession = null
+        }
+    }
+
+    companion object {
+        const val ASSET_DIR = "models/edgesam"
+        private const val DEFAULT_ENCODER_SIZE = 1024
+    }
+}
