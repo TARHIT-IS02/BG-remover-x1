@@ -1,0 +1,77 @@
+name: Universal Android Debug APK Build
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  pull_request:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    name: Test & Build Debug APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Auto-Detect SDK & Install Required Android Platform
+        run: |
+          SDK_MANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDK_MANAGER" --licenses > /dev/null 2>&1 || true
+
+          GRADLE_FILE=""
+          if [ -f "app/build.gradle.kts" ]; then
+            GRADLE_FILE="app/build.gradle.kts"
+          elif [ -f "app/build.gradle" ]; then
+            GRADLE_FILE="app/build.gradle"
+          fi
+
+          COMPILE_SDK=""
+          BUILD_TOOLS=""
+          if [ -n "$GRADLE_FILE" ]; then
+            COMPILE_SDK=$(grep -Eo 'compileSdk[[:space:]]*=?\s*[0-9]+' "$GRADLE_FILE" | grep -Eo '[0-9]+' | head -n1 || true)
+            BUILD_TOOLS=$(grep -Eo 'buildToolsVersion[[:space:]]*=?\s*"[0-9.]+"' "$GRADLE_FILE" | grep -Eo '[0-9.]+' | head -n1 || true)
+          fi
+
+          COMPILE_SDK="${COMPILE_SDK:-36}"
+          PACKAGES="platforms;android-${COMPILE_SDK}"
+          if [ -n "$BUILD_TOOLS" ]; then
+            PACKAGES="$PACKAGES build-tools;${BUILD_TOOLS}"
+          else
+            PACKAGES="$PACKAGES build-tools;${COMPILE_SDK}.0.0"
+          fi
+
+          echo "Installing Android SDK packages: $PACKAGES"
+          "$SDK_MANAGER" $PACKAGES
+
+      - name: Setup Gradle
+        uses: gradle/actions/setup-gradle@v4
+
+      - name: Grant execute permission for gradlew
+        run: chmod +x ./gradlew
+
+      - name: Run Unit Tests
+        run: ./gradlew testDebugUnitTest --no-daemon --stacktrace
+
+      - name: Build Debug APK
+        run: ./gradlew assembleDebug --no-daemon --stacktrace
+
+      - name: Flatten Debug APK Path
+        run: |
+          mkdir -p apk-output
+          find . -path "*/build/outputs/apk/*debug/*.apk" -exec cp -f {} apk-output/ \;
+
+      - name: Upload Debug APK
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ github.event.repository.name }}-Debug-APK
+          path: apk-output/*.apk
+          if-no-files-found: error
