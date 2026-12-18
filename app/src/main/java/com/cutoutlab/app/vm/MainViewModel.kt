@@ -28,12 +28,23 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
+enum class CompareItemStatus {
+    QUEUED,
+    RUNNING,
+    DONE,
+    ERROR
+}
+
 data class CompareResult(
     val engineId: EngineId,
     val label: String,
     val bitmap: Bitmap?,
     val maskResult: MaskResult?,
-    val error: String?
+    val error: String?,
+    val status: CompareItemStatus = CompareItemStatus.QUEUED,
+    val startedAtMs: Long = 0L,
+    val estimatedTotalMs: Long = 2200L,
+    val progressText: String = "Queued"
 )
 
 private data class EditorSnapshot(
@@ -69,6 +80,7 @@ data class MainUiState(
     val lastSavedPath: String? = null,
     val canUndo: Boolean = false,
     val canRedo: Boolean = false,
+    val compareSelection: Set<EngineId> = setOf(EngineId.ML_KIT),
     val compareResults: List<CompareResult> = emptyList(),
     val showCompareGrid: Boolean = false,
     val fullscreenCompareItem: CompareResult? = null
@@ -244,9 +256,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 } else {
                     available.firstOrNull() ?: EngineId.ML_KIT
                 }
+                val nextCompare = state.compareSelection.intersect(available).ifEmpty { available }
                 state.copy(
                     availableEngines = available,
-                    selectedEngine = nextSelected
+                    selectedEngine = nextSelected,
+                    compareSelection = nextCompare
                 )
             }
         }
@@ -557,15 +571,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    fun toggleCompareEngine(id: EngineId) {
+        if (_uiState.value.isBusy) return
+        if (id !in _uiState.value.availableEngines) return
+        _uiState.update { state ->
+            val current = state.compareSelection.toMutableSet()
+            if (id in current) {
+                if (current.size > 1) current.remove(id)
+            } else {
+                current.add(id)
+            }
+            state.copy(compareSelection = current)
+        }
+    }
+
     fun compareAll() {
         val src = _uiState.value.sourceBitmap ?: return
-        val availableList = EngineId.entries.filter { it in _uiState.value.availableEngines }
-        if (availableList.isEmpty()) {
+        val selectedList = EngineId.entries.filter {
+            it in _uiState.value.availableEngines && it in _uiState.value.compareSelection
+        }.ifEmpty {
+            EngineId.entries.filter { it in _uiState.value.availableEngines }
+        }
+        if (selectedList.isEmpty()) {
             _uiState.update { it.copy(errorMessage = "No available models to compare.") }
             return
         }
 
-        val totalEstMs = availableList.sumOf { estimateMsFor(it) }
+        val totalEstMs = selectedList.sumOf { estimateMsFor(it) }
+        val initialCards = selectedList.map { id ->
+            CompareResult(
+                engineId = id,
+                label = id.displayName,
+                bitmap = null,
+                maskResult = null,
+                error = null,
+                status = CompareItemStatus.QUEUED,
+                startedAtMs = 0L,
+                estimatedTotalMs = estimateMsFor(id),
+                progressText = "Queued"
+            )
+        }
+
         activeJob?.cancel()
         activeJob = viewModelScope.launch {
             closeAllEngines()
@@ -575,37 +621,40 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     isCropping = false,
                     showCompareGrid = true,
                     fullscreenCompareItem = null,
-                    compareResults = emptyList(),
+                    compareResults = initialCards,
                     errorMessage = null,
                     infoMessage = null,
                     lastSavedPath = null,
                     processingStartedMs = SystemClock.elapsedRealtime(),
                     estimatedTotalMs = totalEstMs,
-                    statusText = "Comparing ${availableList.size} models"
+                    statusText = "Generating ${selectedList.size} cutout${if (selectedList.size > 1) "s" else ""}"
                 )
             }
-            val collected = mutableListOf<CompareResult>()
+
+            val items = initialCards.toMutableList()
             val s = _uiState.value
 
-            for ((idx, id) in EngineId.entries.withIndex()) {
-                if (id !in _uiState.value.availableEngines) {
-                    collected.add(
-                        CompareResult(
-                            engineId = id,
-                            label = id.displayName,
-                            bitmap = null,
-                            maskResult = null,
-                            error = "model missing"
-                        )
+            for ((idx, id) in selectedList.withIndex()) {
+                val cardStart = SystemClock.elapsedRealtime()
+                items[idx] = items[idx].copy(
+                    status = CompareItemStatus.RUNNING,
+                    startedAtMs = cardStart,
+                    progressText = "Analyzing subject..."
+                )
+                _uiState.update {
+                    it.copy(
+                        compareResults = items.toList(),
+                        statusText = "Running ${idx + 1}/${selectedList.size} · ${id.displayName}"
                     )
-                    _uiState.update { it.copy(compareResults = collected.toList()) }
-                    continue
                 }
-                _uiState.update { it.copy(statusText = "Comparing ${idx + 1}/4 · ${id.displayName}") }
+
                 val engine = engines.getValue(id)
                 try {
                     activeEngineId = id
                     val mask = engine.segment(src)
+                    items[idx] = items[idx].copy(progressText = "Refining edges...")
+                    _uiState.update { it.copy(compareResults = items.toList()) }
+
                     val cutout = withContext(Dispatchers.Default) {
                         MaskOps.applyAlphaMask(
                             src = src,
@@ -615,40 +664,34 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                             smoothnessPct = s.smoothnessPct
                         )
                     }
-                    collected.add(
-                        CompareResult(
-                            engineId = id,
-                            label = id.displayName,
-                            bitmap = cutout,
-                            maskResult = mask,
-                            error = null
-                        )
+                    items[idx] = items[idx].copy(
+                        bitmap = cutout,
+                        maskResult = mask,
+                        error = null,
+                        status = CompareItemStatus.DONE,
+                        progressText = "Done"
                     )
                 } catch (_: OutOfMemoryError) {
-                    collected.add(
-                        CompareResult(
-                            engineId = id,
-                            label = id.displayName,
-                            bitmap = null,
-                            maskResult = null,
-                            error = "out of memory"
-                        )
+                    items[idx] = items[idx].copy(
+                        bitmap = null,
+                        maskResult = null,
+                        error = "Out of memory",
+                        status = CompareItemStatus.ERROR,
+                        progressText = "Failed"
                     )
                 } catch (e: Exception) {
-                    collected.add(
-                        CompareResult(
-                            engineId = id,
-                            label = id.displayName,
-                            bitmap = null,
-                            maskResult = null,
-                            error = e.message ?: "failed"
-                        )
+                    items[idx] = items[idx].copy(
+                        bitmap = null,
+                        maskResult = null,
+                        error = e.message ?: "Failed",
+                        status = CompareItemStatus.ERROR,
+                        progressText = "Failed"
                     )
                 } finally {
                     engine.close()
                     activeEngineId = null
                 }
-                _uiState.update { it.copy(compareResults = collected.toList()) }
+                _uiState.update { it.copy(compareResults = items.toList()) }
             }
 
             _uiState.update {

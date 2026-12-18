@@ -231,8 +231,10 @@ fun MainScreen(viewModel: MainViewModel) {
                         .verticalScroll(rememberScrollState())
                         .padding(horizontal = 16.dp, vertical = 12.dp)
                 ) {
+                    val imgAspect = (src.width.toFloat() / src.height.toFloat()).coerceIn(0.45f, 2.2f)
                     CompareFullscreenView(
                         item = state.fullscreenCompareItem!!,
+                        imageAspect = imgAspect,
                         onSave = { bmp -> viewModel.saveExport(bmp) },
                         onShare = { bmp -> shareBitmap(bmp) },
                         onClose = { viewModel.closeCompareFullscreen() }
@@ -249,8 +251,10 @@ fun MainScreen(viewModel: MainViewModel) {
                     if (state.isBusy) {
                         ProcessingBanner(state = state)
                     }
+                    val imgAspect = (src.width.toFloat() / src.height.toFloat()).coerceIn(0.45f, 2.2f)
                     CompareGrid(
                         results = state.compareResults,
+                        imageAspect = imgAspect,
                         onItemClick = { item -> viewModel.openCompareItem(item) },
                         onClose = { viewModel.closeCompareGrid() }
                     )
@@ -447,6 +451,7 @@ fun MainScreen(viewModel: MainViewModel) {
                         EditorTab.COMPARE -> {
                             ComparePanel(
                                 state = state,
+                                onToggleEngine = { viewModel.toggleCompareEngine(it) },
                                 onCompareAll = { viewModel.compareAll() }
                             )
                         }
@@ -776,23 +781,95 @@ private fun RefinePanel(
 @Composable
 private fun ComparePanel(
     state: MainUiState,
+    onToggleEngine: (EngineId) -> Unit,
     onCompareAll: () -> Unit
 ) {
+    val selectedCount = state.compareSelection.count { it in state.availableEngines }
+    val rows = EngineId.entries.chunked(2)
     Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
-        Text(
-            text = "Run all ready engines (${state.availableEngines.size}/4) sequentially on this photo and compare outputs side by side.",
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(
+                text = "Select 1 to 4 models to compare",
+                style = MaterialTheme.typography.labelMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+            Text(
+                text = "$selectedCount selected",
+                style = MaterialTheme.typography.labelSmall,
+                color = MaterialTheme.colorScheme.primary
+            )
+        }
+        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (row in rows) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    for (id in row) {
+                        val ready = id in state.availableEngines
+                        val selected = ready && id in state.compareSelection
+                        val shape = RoundedCornerShape(12.dp)
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .clip(shape)
+                                .background(
+                                    if (selected) MaterialTheme.colorScheme.primaryContainer
+                                    else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f)
+                                )
+                                .border(
+                                    width = if (selected) 1.5.dp else 1.dp,
+                                    color = if (selected) MaterialTheme.colorScheme.primary
+                                    else MaterialTheme.colorScheme.outline,
+                                    shape = shape
+                                )
+                                .clickable(enabled = ready && !state.isBusy) { onToggleEngine(id) }
+                                .padding(horizontal = 10.dp, vertical = 9.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(7.dp)
+                                    .clip(CircleShape)
+                                    .background(if (ready) ReadyGreen else MissingAmber)
+                            )
+                            Text(
+                                text = id.displayName,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = if (ready) MaterialTheme.colorScheme.onSurface
+                                else MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            if (selected) {
+                                CheckCircleIcon(
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.size(15.dp)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Button(
             onClick = onCompareAll,
-            enabled = !state.isBusy && state.availableEngines.isNotEmpty(),
+            enabled = !state.isBusy && selectedCount > 0,
             shape = RoundedCornerShape(12.dp),
             modifier = Modifier
                 .fillMaxWidth()
                 .height(46.dp)
         ) {
-            Text("Compare all ready models")
+            Text(
+                text = if (selectedCount == 1) "Generate 1 cutout"
+                else "Compare $selectedCount models"
+            )
         }
     }
 }
